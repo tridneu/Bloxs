@@ -17,7 +17,8 @@ var CFG = {
   CART_SPEED:60, // ms between slot switch+place steps
   CART_FLIGHT:80, // ms delay after shot before placing (arrow travel)
   CART_MIN_HOLD:150, // ms minimum hold to count as bow shot (not attack)
-  CART_MAX_PITCH:1.2 // max downward pitch in radians (~69°) — skip if steeper
+  CART_MAX_PITCH:1.2, // max downward pitch in radians (~69°) — skip if steeper
+  CART_AIM_PITCH:1.0 // silent aim: how far down to look for placement (~57°)
 };
 
 // ═══════════════════════════════════════════
@@ -488,21 +489,47 @@ function stopAutoAnchor(){
 var cartMouseDown=0; // timestamp of mousedown
 var cartPlacing=false; // prevent double-trigger
 
-function getCameraPitch(){
-  // Try to get camera pitch from BABYLON scene
+// ── Camera read/write helpers ──
+
+function getCamera(){
+  // Returns {pitch, yaw, set: function} or null
+  // Try noa first (most direct)
   try{
-    if(bScene && bScene.activeCamera){
-      // BABYLON camera: rotation.x is pitch (negative = looking up, positive = looking down)
-      var cam=bScene.activeCamera;
-      if(cam.rotation) return cam.rotation.x;
-      if(cam.beta!==undefined) return cam.beta - Math.PI/2; // ArcRotateCamera
+    if(noa && noa.camera){
+      return {
+        pitch: noa.camera.pitch,
+        yaw: noa.camera.heading,
+        set: function(p,y){noa.camera.pitch=p;noa.camera.heading=y;}
+      };
     }
   }catch(e){}
-  // Try noa camera
+  // Try BABYLON FreeCamera / UniversalCamera (rotation.x = pitch, rotation.y = yaw)
   try{
-    if(noa && noa.camera) return noa.camera.pitch || 0;
+    if(bScene && bScene.activeCamera){
+      var cam=bScene.activeCamera;
+      if(cam.rotation){
+        return {
+          pitch: cam.rotation.x,
+          yaw: cam.rotation.y,
+          set: function(p,y){cam.rotation.x=p;cam.rotation.y=y;}
+        };
+      }
+      // ArcRotateCamera (beta = vertical, alpha = horizontal)
+      if(cam.beta!==undefined){
+        return {
+          pitch: cam.beta - Math.PI/2,
+          yaw: cam.alpha,
+          set: function(p,y){cam.beta=p+Math.PI/2;cam.alpha=y;}
+        };
+      }
+    }
   }catch(e){}
-  return null; // can't determine — allow placement
+  return null;
+}
+
+function getCameraPitch(){
+  var c=getCamera();
+  return c ? c.pitch : null;
 }
 
 function cartOnMouseDown(e){
@@ -534,31 +561,55 @@ function cartOnMouseUp(e){
   cartPlacing=true;
   var spd=CFG.CART_SPEED||60;
 
-  // Arrow is now in flight — fast place rail+cart where we're looking
-  // Small delay for arrow to get ahead of us
+  // Save current camera so we can snap back
+  var cam=getCamera();
+  var savedPitch=cam?cam.pitch:null;
+  var savedYaw=cam?cam.yaw:null;
+  var canAim=cam&&cam.set;
+
+  // Arrow is now in flight — wait for it to get ahead
   setTimeout(function(){
     if(!F.autoCart){cartPlacing=false;return;}
-    // Switch to rail, place
-    simSlot(CFG.CART_RAIL_SLOT);
+
+    // SILENT AIM: snap camera down to look at ground ahead
+    // We keep the same yaw (horizontal direction) but pitch down
+    // to look at the ground a few blocks ahead of us
+    if(canAim){
+      var aimDown=CFG.CART_AIM_PITCH||1.0; // radians (~57° down)
+      cam.set(aimDown, savedYaw);
+    }
+
+    // Small wait for engine to register new look direction
     setTimeout(function(){
-      if(!F.autoCart){cartPlacing=false;return;}
-      simRightClick(); // place rail
+      if(!F.autoCart){cartPlacing=false;if(canAim)cam.set(savedPitch,savedYaw);return;}
+
+      // Switch to rail, place
+      simSlot(CFG.CART_RAIL_SLOT);
       setTimeout(function(){
-        if(!F.autoCart){cartPlacing=false;return;}
-        // Switch to TNT cart, place on rail
-        simSlot(CFG.CART_CART_SLOT);
+        if(!F.autoCart){cartPlacing=false;if(canAim)cam.set(savedPitch,savedYaw);return;}
+        simRightClick(); // place rail on ground ahead
+
         setTimeout(function(){
-          if(!F.autoCart){cartPlacing=false;return;}
-          simRightClick(); // place TNT cart
-          // Switch back to bow for next shot
+          if(!F.autoCart){cartPlacing=false;if(canAim)cam.set(savedPitch,savedYaw);return;}
+          // Switch to TNT cart, place on rail
+          simSlot(CFG.CART_CART_SLOT);
           setTimeout(function(){
-            simSlot(CFG.CART_BOW_SLOT);
-            cartPlacing=false;
+            if(!F.autoCart){cartPlacing=false;if(canAim)cam.set(savedPitch,savedYaw);return;}
+            simRightClick(); // place TNT cart
+
+            // SILENT AIM: snap camera back to original position
+            if(canAim) cam.set(savedPitch, savedYaw);
+
+            // Switch back to bow for next shot
+            setTimeout(function(){
+              simSlot(CFG.CART_BOW_SLOT);
+              cartPlacing=false;
+            },spd);
           },spd);
         },spd);
       },spd);
-    },spd);
-  },CFG.CART_FLIGHT||80); // delay after shot before placing (arrow flight time)
+    },20); // 20ms for engine to register look change
+  },CFG.CART_FLIGHT||80); // delay after shot before placing
 }
 
 function startAutoCart(){
@@ -786,7 +837,8 @@ function renderCat(cat){
       ccfg.style.cssText='padding:4px 12px 8px;';
       ccfg.innerHTML='<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Speed</span><input type="range" min="20" max="200" value="'+CFG.CART_SPEED+'" style="flex:1;height:4px;accent-color:#00ffa3" id="bx-cart-spd"><span style="font-size:10px;color:#00ffa3" id="bx-cart-sval">'+CFG.CART_SPEED+'ms</span></div>'
         +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Flight</span><input type="range" min="0" max="300" value="'+(CFG.CART_FLIGHT||80)+'" style="flex:1;height:4px;accent-color:#ffaa00" id="bx-cart-fl"><span style="font-size:10px;color:#ffaa00" id="bx-cart-fval">'+(CFG.CART_FLIGHT||80)+'ms</span></div>'
-        +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Min pitch</span><input type="range" min="30" max="85" value="69" style="flex:1;height:4px;accent-color:#ff5577" id="bx-cart-pitch"><span style="font-size:10px;color:#ff5577" id="bx-cart-pval">69°</span></div>'
+        +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Aim down</span><input type="range" min="30" max="80" value="57" style="flex:1;height:4px;accent-color:#aa88ff" id="bx-cart-aim"><span style="font-size:10px;color:#aa88ff" id="bx-cart-aval">57°</span></div>'
+        +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Skip if &gt;</span><input type="range" min="30" max="85" value="69" style="flex:1;height:4px;accent-color:#ff5577" id="bx-cart-pitch"><span style="font-size:10px;color:#ff5577" id="bx-cart-pval">69°</span></div>'
         +'<div style="display:flex;gap:6px;font-size:10px;color:rgba(255,255,255,0.5);flex-wrap:wrap">'
         +'<span>Bow</span><input type="number" min="1" max="9" value="'+CFG.CART_BOW_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-bow">'
         +'<span>Rail</span><input type="number" min="1" max="9" value="'+CFG.CART_RAIL_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-rail">'
@@ -804,6 +856,9 @@ function renderCat(cat){
         if(fl) fl.addEventListener('input',function(){CFG.CART_FLIGHT=parseInt(fl.value);if(fval)fval.textContent=fl.value+'ms';});
         var pt=document.getElementById('bx-cart-pitch');
         var pval=document.getElementById('bx-cart-pval');
+        var aim=document.getElementById('bx-cart-aim');
+        var aval=document.getElementById('bx-cart-aval');
+        if(aim) aim.addEventListener('input',function(){CFG.CART_AIM_PITCH=parseInt(aim.value)*Math.PI/180;if(aval)aval.textContent=aim.value+'°';});
         if(pt) pt.addEventListener('input',function(){CFG.CART_MAX_PITCH=parseInt(pt.value)*Math.PI/180;if(pval)pval.textContent=pt.value+'°';});
         var b=document.getElementById('bx-cart-bow');
         var r=document.getElementById('bx-cart-rail');
