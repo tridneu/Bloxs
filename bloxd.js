@@ -130,9 +130,12 @@ function lightScan(){
 //  INPUT SIMULATION
 // ═══════════════════════════════════════════
 
-// noa-engine listens on the container element (#noa-container) for mouse events.
-// When pointer is locked, events go to the locked element.
-// We dispatch on: container, canvas, AND document to cover all cases.
+// STRATEGY: Multiple approaches in priority order:
+// 1. Find & click game's own DOM buttons (hotbar slots, attack/place buttons)
+// 2. Direct noa input state manipulation (if found)
+// 3. Synthetic events on canvas/container/document (least reliable)
+
+var isMobile=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
 function getTargets(){
   if(!canvas) findCanvas();
@@ -144,23 +147,85 @@ function getTargets(){
   return targets;
 }
 
-var isMobile=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+// ── DOM button finder ──
+// Bloxd.io renders UI buttons for mobile controls
+// Cache found elements
 
-// Try to make events appear trusted by overriding isTrusted on the instance
-function trustEvent(evt){
-  try{Object.defineProperty(evt,'isTrusted',{get:function(){return true;}});}catch(e){}
-  return evt;
+var _domCache={slots:{},attack:null,place:null,jump:null,scanned:false};
+
+function scanGameDOM(){
+  _domCache.scanned=true;
+
+  // Find hotbar slots — look for elements that look like inventory slots
+  // Common patterns: numbered children in a hotbar container, elements with slot data
+  var allEls=document.querySelectorAll('[class*="slot"],[class*="hotbar"],[class*="inventory"],[class*="item"],[data-slot]');
+  for(var i=0;i<allEls.length;i++){
+    var el=allEls[i];
+    var slotNum=el.getAttribute('data-slot')||el.getAttribute('data-index');
+    if(slotNum) _domCache.slots[slotNum]=el;
+  }
+
+  // Also try: hotbar is often a row of divs, find by position
+  // Look for elements near bottom-center of screen
+  var hotbarContainer=document.querySelector('[class*="hotbar"],[class*="toolbar"],[class*="action-bar"]');
+  if(hotbarContainer){
+    var children=hotbarContainer.children;
+    for(var j=0;j<children.length&&j<9;j++){
+      if(!_domCache.slots[''+(j+1)]){
+        _domCache.slots[''+(j+1)]=children[j];
+      }
+    }
+  }
+
+  // Find attack/place/jump buttons
+  var btns=document.querySelectorAll('button,[class*="attack"],[class*="place"],[class*="break"],[class*="jump"],[class*="action"],[role="button"]');
+  for(var k=0;k<btns.length;k++){
+    var b=btns[k];
+    var txt=(b.textContent||'').toLowerCase();
+    var cls=(b.className||'').toLowerCase();
+    if(cls.indexOf('attack')>=0||cls.indexOf('break')>=0||cls.indexOf('mine')>=0||txt==='attack') _domCache.attack=b;
+    if(cls.indexOf('place')>=0||cls.indexOf('build')>=0||txt==='place') _domCache.place=b;
+    if(cls.indexOf('jump')>=0||txt==='jump') _domCache.jump=b;
+  }
+
+  // Log what we found
+  var slotCount=Object.keys(_domCache.slots).length;
+  console.log('[BX] DOM scan: '+slotCount+' slots, attack:'+!!_domCache.attack+', place:'+!!_domCache.place);
 }
 
-// Find noa's input state by scanning BABYLON observer scopes
+function touchDOMElement(el){
+  if(!el) return false;
+  try{
+    var rect=el.getBoundingClientRect();
+    var cx=rect.left+rect.width/2;
+    var cy=rect.top+rect.height/2;
+
+    // Try .click() first
+    el.click();
+
+    // Also dispatch touch events on the element
+    var touch;
+    try{touch=new Touch({identifier:Date.now(),target:el,clientX:cx,clientY:cy,screenX:cx,screenY:cy});}catch(e){return true;}
+    el.dispatchEvent(new TouchEvent('touchstart',{touches:[touch],changedTouches:[touch],targetTouches:[touch],bubbles:true,cancelable:true}));
+    setTimeout(function(){
+      el.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[touch],targetTouches:[],bubbles:true,cancelable:true}));
+    },30);
+
+    // Also pointer events
+    el.dispatchEvent(new PointerEvent('pointerdown',{pointerId:1,pointerType:'touch',clientX:cx,clientY:cy,bubbles:true}));
+    setTimeout(function(){
+      el.dispatchEvent(new PointerEvent('pointerup',{pointerId:1,pointerType:'touch',clientX:cx,clientY:cy,bubbles:true}));
+    },30);
+
+    return true;
+  }catch(e){return false;}
+}
+
+// ── noa input state (if accessible) ──
 var _noaInputs=null;
 function findInputs(){
   if(_noaInputs) return _noaInputs;
-  // Method 1: via noa engine
-  try{
-    if(noa && noa.inputs){_noaInputs=noa.inputs;return _noaInputs;}
-  }catch(e){}
-  // Method 2: scan BABYLON scene observers for noa reference
+  try{if(noa&&noa.inputs){_noaInputs=noa.inputs;return _noaInputs;}}catch(e){}
   try{
     if(bScene){
       var lists=[bScene.onBeforeRenderObservable,bScene.onAfterRenderObservable];
@@ -169,101 +234,54 @@ function findInputs(){
         for(var j=0;j<lists[i]._observers.length;j++){
           var s=lists[i]._observers[j].scope;
           if(!s) continue;
-          // noa stores inputs as a property
           try{if(s.inputs&&s.inputs.state){_noaInputs=s.inputs;return _noaInputs;}}catch(e){}
           try{if(s.noa&&s.noa.inputs){_noaInputs=s.noa.inputs;return _noaInputs;}}catch(e){}
         }
       }
     }
   }catch(e){}
-  // Method 3: scan window for objects with inputs.state
-  var globals=['noa','game','engine','app','bloxd','gameInstance'];
-  for(var k=0;k<globals.length;k++){
-    try{
-      var v=window[globals[k]];
-      if(v&&v.inputs&&v.inputs.state){_noaInputs=v.inputs;return _noaInputs;}
-      if(v&&v.noa&&v.noa.inputs){_noaInputs=v.noa.inputs;return _noaInputs;}
-    }catch(e){}
-  }
   return null;
 }
 
-// Direct input state manipulation (bypasses isTrusted checks entirely)
-function directInput(binding, pressed){
+function directInput(binding,pressed){
   var inp=findInputs();
-  if(inp && inp.state){
-    try{
-      inp.state[binding]=!!pressed;
-      return true;
-    }catch(e){}
-  }
+  if(inp&&inp.state){try{inp.state[binding]=!!pressed;return true;}catch(e){}}
   return false;
 }
 
-function fireMouseEvent(type, btn){
+// ── Event dispatch (fallback) ──
+function fireMouseEvent(type,btn){
   var targets=getTargets();
   var cx=window.innerWidth/2, cy=window.innerHeight/2;
   for(var i=0;i<targets.length;i++){
     try{
-      var me=trustEvent(new MouseEvent(type,{
-        button:btn, buttons:btn===0?1:2,
-        which:btn+1,
-        clientX:cx, clientY:cy,
-        screenX:cx, screenY:cy,
-        bubbles:true, cancelable:true, view:window
+      targets[i].dispatchEvent(new MouseEvent(type,{
+        button:btn,buttons:btn===0?1:2,which:btn+1,
+        clientX:cx,clientY:cy,screenX:cx,screenY:cy,
+        bubbles:true,cancelable:true,view:window
       }));
-      targets[i].dispatchEvent(me);
-      var pe=trustEvent(new PointerEvent(type.replace('mouse','pointer'),{
-        button:btn, buttons:btn===0?1:2,
-        which:btn+1, pointerId:1, pointerType:isMobile?'touch':'mouse',
-        clientX:cx, clientY:cy,
-        screenX:cx, screenY:cy,
-        bubbles:true, cancelable:true, view:window
+      targets[i].dispatchEvent(new PointerEvent(type.replace('mouse','pointer'),{
+        button:btn,buttons:btn===0?1:2,which:btn+1,
+        pointerId:1,pointerType:isMobile?'touch':'mouse',
+        clientX:cx,clientY:cy,screenX:cx,screenY:cy,
+        bubbles:true,cancelable:true,view:window
       }));
-      targets[i].dispatchEvent(pe);
     }catch(e){}
   }
-}
-
-function fireTouchEvent(type){
-  var targets=getTargets();
-  var cx=window.innerWidth/2, cy=window.innerHeight/2;
-  var touch;
-  try{touch=new Touch({identifier:1,target:targets[0]||document,clientX:cx,clientY:cy,screenX:cx,screenY:cy});}catch(e){return;}
-  for(var i=0;i<targets.length;i++){
-    try{
-      var te=trustEvent(new TouchEvent(type,{
-        touches:type==='touchend'?[]:[touch],
-        changedTouches:[touch],
-        targetTouches:type==='touchend'?[]:[touch],
-        bubbles:true, cancelable:true, view:window
-      }));
-      targets[i].dispatchEvent(te);
-    }catch(e){}
+  // Also touch on canvas center for mobile
+  if(isMobile&&(type==='mousedown'||type==='mouseup')){
+    var tgt=canvas||targets[0];
+    if(tgt){
+      try{
+        var t=new Touch({identifier:Date.now(),target:tgt,clientX:cx,clientY:cy,screenX:cx,screenY:cy});
+        tgt.dispatchEvent(new TouchEvent(type==='mousedown'?'touchstart':'touchend',{
+          touches:type==='mousedown'?[t]:[],
+          changedTouches:[t],targetTouches:type==='mousedown'?[t]:[],
+          bubbles:true,cancelable:true,view:window
+        }));
+      }catch(e){}
+    }
   }
-}
-
-function simClick(){
-  // Try direct input state first (most reliable)
-  var direct=directInput('fire',true);
-  // Also fire events as fallback
-  fireMouseEvent('mousedown',0);
-  if(isMobile) fireTouchEvent('touchstart');
-  setTimeout(function(){
-    if(direct) directInput('fire',false);
-    fireMouseEvent('mouseup',0);
-    if(isMobile) fireTouchEvent('touchend');
-  },30+Math.random()*25);
-}
-
-function simRightClick(){
-  // Try direct: "alt-fire" or "secondary" or "place" binding
-  var direct=directInput('alt-fire',true)||directInput('place',true)||directInput('secondary',true);
-  fireMouseEvent('mousedown',2);
-  setTimeout(function(){
-    directInput('alt-fire',false);directInput('place',false);directInput('secondary',false);
-    fireMouseEvent('mouseup',2);
-  },30+Math.random()*20);
 }
 
 function simKey(code,key,down){
@@ -271,30 +289,57 @@ function simKey(code,key,down){
   targets.push(document.body);
   for(var i=0;i<targets.length;i++){
     try{
-      var ke=trustEvent(new KeyboardEvent(down?'keydown':'keyup',{
-        code:code, key:key, keyCode:key===' '?32:key==='Shift'?16:key.charCodeAt(0),
-        bubbles:true, cancelable:true, view:window
+      targets[i].dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{
+        code:code,key:key,keyCode:key===' '?32:key==='Shift'?16:key.charCodeAt(0),
+        bubbles:true,cancelable:true,view:window
       }));
-      targets[i].dispatchEvent(ke);
     }catch(e){}
   }
 }
 
-// Hotbar slot selection (press number keys 1-9)
-// noa binds slots as '1','2',... so try direct input too
-function simSlot(num){
-  // Try direct input binding (noa uses slot names like '1','2',etc or 'hotbar-1')
-  directInput(''+num,true);
-  directInput('hotbar-'+num,true);
-  directInput('slot'+num,true);
+// ── High-level actions ──
 
+function simClick(){
+  // 1. Try DOM attack button
+  if(!_domCache.scanned) scanGameDOM();
+  if(_domCache.attack && touchDOMElement(_domCache.attack)) return;
+  // 2. Try direct noa input
+  var direct=directInput('fire',true);
+  // 3. Synthetic events
+  fireMouseEvent('mousedown',0);
+  setTimeout(function(){
+    if(direct) directInput('fire',false);
+    fireMouseEvent('mouseup',0);
+  },30+Math.random()*25);
+}
+
+function simRightClick(){
+  // 1. Try DOM place button
+  if(!_domCache.scanned) scanGameDOM();
+  if(_domCache.place && touchDOMElement(_domCache.place)) return;
+  // 2. Direct noa
+  directInput('alt-fire',true);directInput('place',true);
+  // 3. Synthetic
+  fireMouseEvent('mousedown',2);
+  setTimeout(function(){
+    directInput('alt-fire',false);directInput('place',false);
+    fireMouseEvent('mouseup',2);
+  },30+Math.random()*20);
+}
+
+function simSlot(num){
+  // 1. Try DOM hotbar slot
+  if(!_domCache.scanned) scanGameDOM();
+  var slotEl=_domCache.slots[''+num]||_domCache.slots[''+(num-1)]; // 0-indexed fallback
+  if(slotEl && touchDOMElement(slotEl)){return;}
+  // 2. Direct noa input
+  directInput(''+num,true);directInput('hotbar-'+num,true);
+  // 3. Keyboard events
   var code='Digit'+num, key=''+num;
   simKey(code,key,true);
   setTimeout(function(){
     simKey(code,key,false);
-    directInput(''+num,false);
-    directInput('hotbar-'+num,false);
-    directInput('slot'+num,false);
+    directInput(''+num,false);directInput('hotbar-'+num,false);
   },40);
 }
 
@@ -982,6 +1027,20 @@ function renderCat(cat){
         msg+='Camera: '+(getCamera()?'Read/Write':'No access')+'\n';
         msg+='Canvas: '+(canvas?'Found':'Not found')+'\n';
         msg+='Container: '+(document.getElementById('noa-container')?'Found':'Not found')+'\n';
+        // DOM scan
+        scanGameDOM();
+        var slotCount=Object.keys(_domCache.slots).length;
+        msg+='DOM slots: '+slotCount+'\n';
+        msg+='DOM attack btn: '+(_domCache.attack?'Found':'Not found')+'\n';
+        msg+='DOM place btn: '+(_domCache.place?'Found':'Not found')+'\n';
+        // List all interactive-looking elements for debugging
+        var allBtns=document.querySelectorAll('button,[role="button"],[class*="btn"],[class*="action"]');
+        if(allBtns.length>0){
+          msg+='Buttons found: '+allBtns.length+'\n';
+          for(var bi=0;bi<Math.min(allBtns.length,10);bi++){
+            msg+='  '+bi+': '+(allBtns[bi].className||'').substring(0,40)+' "'+(allBtns[bi].textContent||'').substring(0,20)+'"\n';
+          }
+        }
         msg+='Injection Level: '+injLvl+'/2';
         scanBtn.textContent='Scan Complete';
         alert(msg);
