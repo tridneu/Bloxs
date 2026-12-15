@@ -1,19 +1,40 @@
-// BX Client v3.1 — Bloxd.io
-// Webpack + fallback injection, proven entity API
+// BX Client v4.0 — Bloxd.io
+// Anti-ban Proxy hooks, auto anchor/cart/mace, robust injection
 (function(){
 'use strict';
-if(window.__bx31) return;
-window.__bx31 = true;
+if(window.__bx4) return;
+window.__bx4 = true;
 
 // ═══════════════════════════════════════
-// CORE
+// ANTI-DETECTION: Proxy-based hooks
+// All hooks stringify as [native code]
+// ═══════════════════════════════════════
+var _origCall = Function.prototype.call;
+var _origApply = Function.prototype.apply;
+var _origToString = Function.prototype.toString;
+
+function makeNative(fn, original) {
+  // Proxy wrapping a native fn returns native toString
+  return new Proxy(fn, {
+    apply: function(t, ctx, args) { return Reflect.apply(t, ctx, args); },
+    get: function(t, prop) {
+      if(prop === 'toString') return function(){ return _origToString.call(original || t); };
+      return Reflect.get(t, prop);
+    }
+  });
+}
+
+// ═══════════════════════════════════════
+// CORE STATE
 // ═══════════════════════════════════════
 var G = {
   noa: null,
   injected: false,
   method: '',
   pid: 1,
-  wpRequire: null
+  wpRequire: null,
+  attackCount: 0,
+  attackResetTime: 0
 };
 
 function dist(a,b){
@@ -22,64 +43,115 @@ function dist(a,b){
   return Math.sqrt(dx*dx+dy*dy+dz*dz);
 }
 
+function rand(min,max){ return min + Math.random()*(max-min); }
+
 // ═══════════════════════════════════════
 // MODULE TOGGLES
 // ═══════════════════════════════════════
 var M = {
-  killAura:   {on:false, label:'Kill Aura',   cat:'Combat',   desc:'Auto-hit nearby'},
-  aimbot:     {on:false, label:'Aimbot',       cat:'Combat',   desc:'Snap to nearest'},
-  triggerBot: {on:false, label:'Trigger Bot',  cat:'Combat',   desc:'Auto-attack on look'},
-  autoClickL: {on:false, label:'Auto Click',   cat:'Combat',   desc:'Fast left click'},
-  antiShake:  {on:false, label:'Anti Shake',   cat:'Combat',   desc:'Less screen shake'},
-  speed:      {on:false, label:'Speed',        cat:'Move',     desc:'Move 1.3x faster'},
-  autoSprint: {on:false, label:'Auto Sprint',  cat:'Move',     desc:'Always run'},
-  infJump:    {on:false, label:'Inf Jump',     cat:'Move',     desc:'Jump in air'},
-  noFall:     {on:false, label:'No Fall',      cat:'Move',     desc:'Soft landing'},
-  scaffold:   {on:false, label:'Scaffold',     cat:'Move',     desc:'Auto-place below'},
-  esp:        {on:false, label:'ESP',          cat:'Render',   desc:'See players'},
-  tracers:    {on:false, label:'Tracers',      cat:'Render',   desc:'Lines to players'},
-  fullBright: {on:false, label:'Full Bright',  cat:'Render',   desc:'No darkness'}
+  // Combat
+  killAura:   {on:false, label:'Kill Aura',    cat:'Combat', desc:'Auto-hit nearby'},
+  aimbot:     {on:false, label:'Aimbot',        cat:'Combat', desc:'Snap to nearest'},
+  triggerBot: {on:false, label:'Trigger Bot',   cat:'Combat', desc:'Auto-attack on look'},
+  autoClickL: {on:false, label:'Auto Click',    cat:'Combat', desc:'Fast left click'},
+  autoMace:   {on:false, label:'Auto Mace',     cat:'Combat', desc:'Mace on fall hit'},
+  antiShake:  {on:false, label:'Anti Shake',    cat:'Combat', desc:'Less screen shake'},
+  // Move
+  speed:      {on:false, label:'Speed',         cat:'Move',   desc:'1.3x faster'},
+  autoSprint: {on:false, label:'Auto Sprint',   cat:'Move',   desc:'Always run'},
+  infJump:    {on:false, label:'Inf Jump',      cat:'Move',   desc:'Jump in air'},
+  noFall:     {on:false, label:'No Fall',       cat:'Move',   desc:'Soft landing'},
+  scaffold:   {on:false, label:'Scaffold',      cat:'Move',   desc:'Auto-place below'},
+  autoAnchor: {on:false, label:'Auto Anchor',   cat:'Move',   desc:'Auto-place anchor'},
+  autoCart:   {on:false, label:'Auto Cart',     cat:'Move',   desc:'Auto-use cart'},
+  // Render
+  esp:        {on:false, label:'ESP',           cat:'Render', desc:'See players'},
+  tracers:    {on:false, label:'Tracers',       cat:'Render', desc:'Lines to players'},
+  fullBright: {on:false, label:'Full Bright',   cat:'Render', desc:'No darkness'},
+  // Safety
+  antiBan:    {on:true,  label:'Anti Ban',      cat:'Safety', desc:'Bypass detection'}
 };
 
 var S = {
   kaRange: 4.5,
-  kaCPS: 10,
-  aimSmooth: 0.25,
+  kaCPS: 8,
+  aimSmooth: 0.12,
   speedMult: 1.3,
-  aclickCPS: 12,
-  espColor: '#00ff88'
+  aclickCPS: 10,
+  espColor: '#00ff88',
+  // Anti-ban settings (from Dr4am pattern)
+  abDelayMin: 100,
+  abDelayMax: 300,
+  abRotSmooth: 0.1,
+  abMaxAPS: 5
 };
 
 // ═══════════════════════════════════════
-// GAME API — uses indexed entity methods
+// GAME API
 // ═══════════════════════════════════════
 var game = {
+  _posIdx: null,
+  _moveIdx: null,
+  _heldIdx: null,
+
+  // Discover correct entity function indices
+  discoverIndices: function() {
+    if(!G.noa || !G.noa.entities) return;
+    var vals = Object.values(G.noa.entities);
+    var pid = G.pid;
+    // Find getPosition (returns obj with .position array of 3)
+    for(var i=20; i<50; i++){
+      if(typeof vals[i] !== 'function') continue;
+      try {
+        var r = vals[i](pid);
+        if(r && r.position && r.position.length === 3) {
+          game._posIdx = i;
+          break;
+        }
+      } catch(e){}
+    }
+    // Find getMoveState (returns obj with .running or .maxSpeed)
+    for(var i=20; i<50; i++){
+      if(typeof vals[i] !== 'function' || i === game._posIdx) continue;
+      try {
+        var r2 = vals[i](pid);
+        if(r2 && (r2.running !== undefined || r2.maxSpeed !== undefined)) {
+          game._moveIdx = i;
+          break;
+        }
+      } catch(e){}
+    }
+    // Find getHeldItem (returns obj with .attributes or null)
+    for(var i=20; i<50; i++){
+      if(typeof vals[i] !== 'function' || i === game._posIdx || i === game._moveIdx) continue;
+      try {
+        var r3 = vals[i](pid);
+        if(r3 && (r3.attributes !== undefined || r3.id !== undefined)) {
+          game._heldIdx = i;
+          break;
+        }
+      } catch(e){}
+    }
+    // Defaults from Steroids indices
+    if(!game._posIdx) game._posIdx = 28;
+    if(!game._moveIdx) game._moveIdx = 36;
+    if(!game._heldIdx) game._heldIdx = 39;
+    console.log('[BX] Indices: pos='+game._posIdx+' move='+game._moveIdx+' held='+game._heldIdx);
+  },
+
   getPos: function(id) {
     if(!G.noa) return null;
-    // Method 1: indexed (Steroids pattern — index 28)
     try {
       var v = Object.values(G.noa.entities);
-      if(typeof v[28]==='function') {
-        var r = v[28](id);
+      var idx = game._posIdx || 28;
+      if(typeof v[idx]==='function') {
+        var r = v[idx](id);
         if(r && r.position) return r.position;
       }
     } catch(e){}
-    // Method 2: getState
     try {
       var s = G.noa.entities.getState(id, 'position');
       if(s && s.position) return s.position;
-    } catch(e){}
-    // Method 3: scan for position-returning functions
-    try {
-      var v2 = Object.values(G.noa.entities);
-      for(var i=20; i<40; i++){
-        if(typeof v2[i]==='function'){
-          try {
-            var r2 = v2[i](id);
-            if(r2 && r2.position && Array.isArray(r2.position) && r2.position.length===3) return r2.position;
-          } catch(e2){}
-        }
-      }
     } catch(e){}
     return null;
   },
@@ -88,9 +160,20 @@ var game = {
     if(!G.noa) return null;
     try {
       var v = Object.values(G.noa.entities);
-      if(typeof v[36]==='function') return v[36](id);
+      var idx = game._moveIdx || 36;
+      if(typeof v[idx]==='function') return v[idx](id);
     } catch(e){}
     try { return G.noa.entities.getState(id, 'movement'); } catch(e){}
+    return null;
+  },
+
+  getHeldItem: function(id) {
+    if(!G.noa) return null;
+    try {
+      var v = Object.values(G.noa.entities);
+      var idx = game._heldIdx || 39;
+      if(typeof v[idx]==='function') return v[idx](id);
+    } catch(e){}
     return null;
   },
 
@@ -100,22 +183,31 @@ var game = {
     return null;
   },
 
+  getItemName: function(id) {
+    var item = game.getHeldItem(id);
+    if(!item) return '';
+    try {
+      if(item.attributes && item.attributes.customDisplayName) return item.attributes.customDisplayName;
+      if(item.displayName) return item.displayName;
+      if(item.name) return item.name;
+      if(item.id) return String(item.id);
+    } catch(e){}
+    return '';
+  },
+
   getPlayers: function() {
     if(!G.noa) return [];
     var me = G.pid;
     var myPos = game.getPos(me);
     if(!myPos) return [];
     var out = [];
-    // Scan entity IDs 0-99
     for(var id=0; id<100; id++){
       if(id===me) continue;
       try {
         var pos = game.getPos(id);
         if(!pos) continue;
         var d = dist(myPos, pos);
-        if(d > 0.1 && d < 80){
-          out.push({id:id, pos:pos, dist:d});
-        }
+        if(d > 0.1 && d < 80) out.push({id:id, pos:pos, dist:d});
       } catch(e){}
     }
     out.sort(function(a,b){ return a.dist - b.dist; });
@@ -128,8 +220,8 @@ var game = {
             document.querySelector('canvas');
     if(!c) return;
     var r = c.getBoundingClientRect();
-    var cx = r.left + r.width/2;
-    var cy = r.top + r.height/2;
+    var cx = r.left + r.width/2 + rand(-2,2);
+    var cy = r.top + r.height/2 + rand(-2,2);
     var base = {
       bubbles:true, cancelable:true,
       clientX:cx, clientY:cy,
@@ -137,10 +229,11 @@ var game = {
     };
     c.dispatchEvent(new PointerEvent('pointerdown', base));
     c.dispatchEvent(new MouseEvent('mousedown', base));
+    var delay = M.antiBan.on ? rand(S.abDelayMin/4, S.abDelayMax/4) : rand(20,40);
     setTimeout(function(){
       c.dispatchEvent(new PointerEvent('pointerup', base));
       c.dispatchEvent(new MouseEvent('mouseup', base));
-    }, 25 + Math.random()*20);
+    }, delay);
   },
 
   lookAt: function(tpos, mypos) {
@@ -156,202 +249,196 @@ var game = {
     var dY = yaw - cy;
     while(dY > Math.PI) dY -= 2*Math.PI;
     while(dY < -Math.PI) dY += 2*Math.PI;
-    cam.heading = cy + dY * S.aimSmooth;
-    cam.pitch = cp + (pitch - cp) * S.aimSmooth;
+    var smooth = M.antiBan.on ? S.abRotSmooth : S.aimSmooth;
+    cam.heading = cy + dY * smooth;
+    cam.pitch = cp + (pitch - cp) * smooth;
   }
 };
 
 // ═══════════════════════════════════════
-// INJECTION — 4 methods
+// INJECTION — 4 methods with logging
 // ═══════════════════════════════════════
 function setNoa(noa, method) {
   if(G.injected) return false;
   if(!noa || !noa.entities) return false;
-  // Verify: must have camera or rendering or playerEntity
-  if(!noa.camera && !noa.rendering && noa.playerEntity===undefined) return false;
   G.noa = noa;
   G.injected = true;
   G.method = method;
-  G.pid = noa.playerEntity || 1;
+  G.pid = noa.playerEntity !== undefined ? noa.playerEntity : 1;
   window.noa = noa;
-  console.log('%c[BX] Hooked via ' + method + ' | pid=' + G.pid, 'color:#0f0;font-weight:bold');
+  console.log('%c[BX] HOOKED via '+method+' pid='+G.pid, 'color:#0f0;font-size:14px;font-weight:bold');
+  game.discoverIndices();
   updateStatus();
   startLoop();
   return true;
 }
 
-// METHOD 1: webpackChunkbloxd (primary — from Bloxd Steroids)
-function hookWebpackChunk() {
-  try {
-    window.webpackChunkbloxd = window.webpackChunkbloxd || [];
-    var arr = window.webpackChunkbloxd;
-
-    var fakeId = Math.floor(Math.random()*90000)+10000;
-    arr.push([
-      [fakeId],
-      {},
-      function(require) {
-        G.wpRequire = require;
-      }
-    ]);
-
-    if(G.wpRequire) {
-      return findNoaInWebpack(G.wpRequire, 'wpChunk');
-    }
-  } catch(e) {
-    console.log('[BX] wpChunk error:', e.message);
-  }
-  return false;
-}
-
-// METHOD 2: Property descriptor scan (from funnySCRIPT / Simple Client)
-function hookWebpackDescriptor() {
+// 1. Descriptor scan — most reliable for bookmarklet (post-load)
+function hookDescriptor() {
   try {
     var desc = Object.getOwnPropertyDescriptors(window);
-    var wpKey = Object.keys(desc).find(function(k) {
+    var keys = Object.keys(desc);
+    var wpKey = null;
+    for(var i=0; i<keys.length; i++) {
       try {
-        var s = desc[k] && desc[k].set;
-        if(!s) return false;
-        var str = s.toString();
-        return str.indexOf('++') !== -1 || str.indexOf('+ +') !== -1;
-      } catch(e) { return false; }
-    });
-
-    if(!wpKey || !window[wpKey]) return false;
-
-    var wpArr = window[wpKey];
-    // Trigger self-assignment to initialize
-    window[wpKey] = wpArr;
-
+        var d = desc[keys[i]];
+        if(!d || !d.set) continue;
+        var str = d.set.toString();
+        if(str.indexOf('++') !== -1 || str.indexOf('+ +') !== -1) {
+          wpKey = keys[i];
+          break;
+        }
+      } catch(e){}
+    }
+    if(!wpKey) {
+      console.log('[BX] desc: no webpack property found');
+      return false;
+    }
+    console.log('[BX] desc: found webpack at window.'+wpKey);
+    // Self-assign to trigger setter
+    var arr = window[wpKey];
+    window[wpKey] = arr;
+    arr = window[wpKey];
+    // Push fake module to get require
+    var wp = null;
     var fakeId = Math.floor(Math.random()*9999999)+1;
-    wpArr.push([
-      [fakeId],
-      {},
-      function(require) { G.wpRequire = require; }
-    ]);
-
-    if(G.wpRequire) {
-      return findNoaInWebpack(G.wpRequire, 'wpDesc');
+    arr.push([[fakeId], {}, function(r){ wp = r; }]);
+    if(!wp) {
+      console.log('[BX] desc: push did not yield require');
+      return false;
     }
+    console.log('[BX] desc: got webpack require');
+    G.wpRequire = wp;
+    return findNoa(wp, 'desc');
   } catch(e) {
-    console.log('[BX] wpDesc error:', e.message);
+    console.log('[BX] desc error:', e.message);
+    return false;
   }
+}
+
+// 2. webpackChunkbloxd direct
+function hookChunk() {
+  try {
+    if(!window.webpackChunkbloxd) {
+      console.log('[BX] chunk: webpackChunkbloxd not found');
+      return false;
+    }
+    var wp = null;
+    var fakeId = Math.floor(Math.random()*90000)+10000;
+    window.webpackChunkbloxd.push([[fakeId], {}, function(r){ wp = r; }]);
+    if(!wp) {
+      console.log('[BX] chunk: push did not yield require');
+      return false;
+    }
+    console.log('[BX] chunk: got webpack require');
+    G.wpRequire = wp;
+    return findNoa(wp, 'chunk');
+  } catch(e) {
+    console.log('[BX] chunk error:', e.message);
+    return false;
+  }
+}
+
+// Search webpack modules for noa engine
+function findNoa(wp, label) {
+  // Search module cache (wp.c)
+  var cacheKeys = [];
+  try { if(wp.c) cacheKeys = Object.keys(wp.c); } catch(e){}
+  console.log('[BX] '+label+': searching '+cacheKeys.length+' cached modules');
+
+  for(var i=0; i<cacheKeys.length; i++) {
+    try {
+      var mod = wp.c[cacheKeys[i]];
+      var exp = mod && mod.exports;
+      if(!exp) continue;
+
+      // Direct match
+      if(exp.entities) { if(setNoa(exp, label+'.c.direct')) return true; }
+
+      // Default export
+      if(exp.default && exp.default.entities) { if(setNoa(exp.default, label+'.c.default')) return true; }
+
+      // Sub-properties (bloxdProps pattern)
+      if(typeof exp === 'object') {
+        var sk = Object.keys(exp);
+        for(var j=0; j<sk.length; j++) {
+          try {
+            var sub = exp[sk[j]];
+            if(sub && typeof sub === 'object' && sub.entities) {
+              if(setNoa(sub, label+'.c.sub')) return true;
+            }
+          } catch(e2){}
+        }
+      }
+    } catch(e){}
+  }
+
+  // Try requiring uncached modules
+  var modKeys = [];
+  try { if(wp.m) modKeys = Object.keys(wp.m); } catch(e){}
+  console.log('[BX] '+label+': trying '+modKeys.length+' module definitions');
+
+  for(var i=0; i<modKeys.length; i++) {
+    if(wp.c && wp.c[modKeys[i]]) continue; // skip cached
+    try {
+      var m = wp(modKeys[i]);
+      if(!m) continue;
+      if(m.entities) { if(setNoa(m, label+'.m.direct')) return true; }
+      if(m.default && m.default.entities) { if(setNoa(m.default, label+'.m.default')) return true; }
+      if(typeof m === 'object') {
+        var sk2 = Object.keys(m);
+        for(var j=0; j<sk2.length; j++) {
+          try {
+            var sub2 = m[sk2[j]];
+            if(sub2 && typeof sub2 === 'object' && sub2.entities) {
+              if(setNoa(sub2, label+'.m.sub')) return true;
+            }
+          } catch(e3){}
+        }
+      }
+    } catch(e){}
+  }
+  console.log('[BX] '+label+': noa not found in modules');
   return false;
 }
 
-function findNoaInWebpack(wp, label) {
-  // Search module cache first (wp.c)
-  if(wp.c) {
-    var cached = Object.values(wp.c);
-    for(var i=0; i<cached.length; i++) {
-      try {
-        var mod = cached[i];
-        // Module cache entries are {exports: ...}
-        var exp = mod && mod.exports;
-        if(!exp) continue;
-        if(exp.entities && (exp.camera || exp.rendering || exp.playerEntity !== undefined)) {
-          if(setNoa(exp, label+'-cache')) return true;
-        }
-        // Check default export
-        if(exp.default && exp.default.entities) {
-          if(setNoa(exp.default, label+'-default')) return true;
-        }
-        // Check sub-properties (bloxdProps pattern from Steroids)
-        if(typeof exp === 'object') {
-          var subKeys = Object.keys(exp);
-          for(var j=0; j<subKeys.length; j++) {
-            try {
-              var sub = exp[subKeys[j]];
-              if(sub && sub.entities && (sub.camera || sub.rendering)) {
-                if(setNoa(sub, label+'-sub')) return true;
-              }
-            } catch(e2){}
-          }
-        }
-      } catch(e){}
-    }
-  }
-
-  // Also try searching all module exports for objects with .entities
-  if(wp.m) {
-    var mKeys = Object.keys(wp.m);
-    for(var i=0; i<mKeys.length; i++) {
-      try {
-        // Check if already in cache to avoid re-executing
-        if(wp.c && wp.c[mKeys[i]]) continue;
-        var mod2 = wp(mKeys[i]);
-        if(!mod2) continue;
-        if(mod2.entities && (mod2.camera || mod2.rendering)) {
-          if(setNoa(mod2, label+'-req')) return true;
-        }
-        if(mod2.default && mod2.default.entities) {
-          if(setNoa(mod2.default, label+'-reqDef')) return true;
-        }
-        if(typeof mod2 === 'object') {
-          var sk = Object.keys(mod2);
-          for(var j=0; j<sk.length; j++) {
-            try {
-              var s = mod2[sk[j]];
-              if(s && s.entities && (s.camera || s.rendering)) {
-                if(setNoa(s, label+'-reqSub')) return true;
-              }
-            } catch(e3){}
-          }
-        }
-      } catch(e){}
-    }
-  }
-  return false;
-}
-
-// METHOD 3: Function.prototype.call hook (catches noa if game reinits)
+// 3. Function.prototype.call hook (Proxy-based, looks native)
 function hookFnCall() {
   try {
-    var origCall = Function.prototype.call;
     var captured = false;
-    Object.defineProperty(Function.prototype, 'call', {
-      enumerable: false, configurable: true, writable: true,
-      value: function(thisArg) {
-        if(!captured) {
-          for(var i=0; i<Math.min(arguments.length, 5); i++) {
-            try {
-              var a = arguments[i];
-              if(a && a.entities && a.bloxd) {
-                captured = true;
-                setNoa(a, 'fn.call');
-                break;
-              }
-              if(a && a.entities && a.camera) {
-                captured = true;
-                setNoa(a, 'fn.call2');
-                break;
-              }
-            } catch(e){}
-          }
+    var hookedCall = function(thisArg) {
+      if(!captured) {
+        for(var i=0; i<Math.min(arguments.length, 5); i++) {
+          try {
+            var a = arguments[i];
+            if(a && a.entities && (a.bloxd || a.camera || a.rendering)) {
+              captured = true;
+              setNoa(a, 'fn.call');
+              break;
+            }
+          } catch(e){}
         }
-        return origCall.apply(this, arguments);
       }
-    });
+      return _origCall.apply(this, arguments);
+    };
+    // Use Proxy so toString returns native code
+    Function.prototype.call = makeNative(hookedCall, _origCall);
+    console.log('[BX] fn.call hook installed (native proxy)');
   } catch(e) {
-    console.log('[BX] fn.call hook error:', e.message);
+    console.log('[BX] fn.call error:', e.message);
   }
 }
 
-// METHOD 4: Window scan (brute force)
+// 4. Window scan
 function scanWindow() {
-  // Check common globals
-  try { if(window.noa && window.noa.entities) { return setNoa(window.noa, 'window.noa'); } } catch(e){}
-  try { if(window.bloxd && window.bloxd.noa && window.bloxd.noa.entities) { return setNoa(window.bloxd.noa, 'bloxd.noa'); } } catch(e){}
-
-  // Scan all window properties
+  try { if(window.noa && window.noa.entities) return setNoa(window.noa, 'win.noa'); } catch(e){}
   try {
     var keys = Object.keys(window);
     for(var i=0; i<keys.length; i++) {
       try {
         var v = window[keys[i]];
-        if(v && typeof v === 'object' && v.entities && v.camera &&
-           typeof v.entities.getState === 'function') {
-          if(setNoa(v, 'window-scan')) return true;
+        if(v && typeof v === 'object' && v.entities && !v.__bx4) {
+          if(setNoa(v, 'win.scan')) return true;
         }
       } catch(e){}
     }
@@ -363,13 +450,30 @@ function scanWindow() {
 // MODULE LOOP
 // ═══════════════════════════════════════
 var loopId = null;
-var lastKA = 0;
-var lastAC = 0;
+var lastKA = 0, lastAC = 0, lastAnchor = 0, lastCart = 0, lastMace = 0;
 var origSpeed = null;
+var prevY = null; // track fall height for mace
 
 function startLoop() {
   if(loopId) return;
   loopId = setInterval(tick, 50);
+}
+
+function canAttack() {
+  if(!M.antiBan.on) return true;
+  var now = Date.now();
+  if(now - G.attackResetTime > 1000) {
+    G.attackCount = 0;
+    G.attackResetTime = now;
+  }
+  if(G.attackCount >= S.abMaxAPS) return false;
+  G.attackCount++;
+  return true;
+}
+
+function getAttackDelay() {
+  if(M.antiBan.on) return rand(S.abDelayMin, S.abDelayMax);
+  return 1000 / S.kaCPS;
 }
 
 function tick() {
@@ -378,13 +482,14 @@ function tick() {
   var myPos = game.getPos(G.pid);
   if(!myPos) return;
 
-  // ── SPEED ──
+  // ── SPEED (capped with anti-ban) ──
   if(M.speed.on) {
     try {
       var mv = game.getMove(G.pid);
       if(mv) {
         if(origSpeed===null) origSpeed = mv.maxSpeed;
-        mv.maxSpeed = origSpeed * S.speedMult;
+        var mult = M.antiBan.on ? Math.min(S.speedMult, 1.3) : S.speedMult;
+        mv.maxSpeed = origSpeed * mult;
       }
     } catch(e){}
   } else if(origSpeed!==null) {
@@ -394,10 +499,7 @@ function tick() {
 
   // ── AUTO SPRINT ──
   if(M.autoSprint.on) {
-    try {
-      var mv3 = game.getMove(G.pid);
-      if(mv3) mv3.running = true;
-    } catch(e){}
+    try { var mv3 = game.getMove(G.pid); if(mv3) mv3.running = true; } catch(e){}
   }
 
   // ── INF JUMP ──
@@ -431,7 +533,52 @@ function tick() {
     } catch(e){}
   }
 
-  // ── COMBAT ──
+  // ── AUTO ANCHOR ──
+  if(M.autoAnchor.on && now - lastAnchor > 500) {
+    try {
+      var itemName = game.getItemName(G.pid).toLowerCase();
+      if(itemName.indexOf('anchor') !== -1 || itemName.indexOf('crystal') !== -1) {
+        game.click(2); // right click to place
+        lastAnchor = now;
+      }
+    } catch(e){}
+  }
+
+  // ── AUTO CART ──
+  if(M.autoCart.on && now - lastCart > 800) {
+    try {
+      var cartName = game.getItemName(G.pid).toLowerCase();
+      if(cartName.indexOf('cart') !== -1 || cartName.indexOf('minecart') !== -1) {
+        game.click(2); // right click to place
+        lastCart = now;
+      }
+    } catch(e){}
+  }
+
+  // ── AUTO MACE (attack when falling for bonus damage) ──
+  if(M.autoMace.on) {
+    try {
+      var maceName = game.getItemName(G.pid).toLowerCase();
+      if(maceName.indexOf('mace') !== -1) {
+        var ph3 = game.getPhysics(G.pid);
+        var curY = myPos[1];
+        if(prevY !== null && prevY - curY > 1.5) {
+          // Falling — check for nearby players
+          var players = game.getPlayers();
+          if(players.length > 0 && players[0].dist < 5 && now - lastMace > 200) {
+            game.lookAt(players[0].pos, myPos);
+            game.click(0);
+            lastMace = now;
+          }
+        }
+        prevY = curY;
+      } else {
+        prevY = null;
+      }
+    } catch(e){}
+  }
+
+  // ── COMBAT (with anti-ban rate limiting) ──
   var players = [];
   if(M.killAura.on || M.aimbot.on || M.triggerBot.on) {
     players = game.getPlayers();
@@ -439,8 +586,8 @@ function tick() {
 
   // Kill Aura
   if(M.killAura.on && players.length > 0) {
-    var interval = 1000 / S.kaCPS;
-    if(now - lastKA >= interval) {
+    var kaDelay = getAttackDelay();
+    if(now - lastKA >= kaDelay && canAttack()) {
       for(var i=0; i<players.length; i++) {
         if(players[i].dist <= S.kaRange) {
           game.lookAt(players[i].pos, myPos);
@@ -459,15 +606,13 @@ function tick() {
 
   // Trigger Bot
   if(M.triggerBot.on) {
-    try {
-      if(G.noa._targetedEntity) game.click(0);
-    } catch(e){}
+    try { if(G.noa._targetedEntity && canAttack()) game.click(0); } catch(e){}
   }
 
   // Auto Click
   if(M.autoClickL.on) {
-    var aclInt = 1000 / S.aclickCPS;
-    if(now - lastAC >= aclInt) {
+    var aclDelay = M.antiBan.on ? rand(S.abDelayMin, S.abDelayMax) : 1000/S.aclickCPS;
+    if(now - lastAC >= aclDelay && canAttack()) {
       game.click(0);
       lastAC = now;
     }
@@ -476,10 +621,8 @@ function tick() {
   // Scaffold
   if(M.scaffold.on) {
     try {
-      var ph3 = game.getPhysics(G.pid);
-      if(ph3 && ph3.body && ph3.body.velocity && ph3.body.velocity[1] < -0.1) {
-        game.click(2);
-      }
+      var ph4 = game.getPhysics(G.pid);
+      if(ph4 && ph4.body && ph4.body.velocity && ph4.body.velocity[1] < -0.1) game.click(2);
     } catch(e){}
   }
 }
@@ -487,7 +630,7 @@ function tick() {
 // ═══════════════════════════════════════
 // ESP OVERLAY
 // ═══════════════════════════════════════
-var espCvs = null, espCtx = null, espAnim = null;
+var espCvs=null, espCtx=null, espAnim=null;
 
 function startESP() {
   if(espCvs) return;
@@ -497,13 +640,11 @@ function startESP() {
   espCtx = espCvs.getContext('2d');
   espDraw();
 }
-
 function stopESP() {
   if(espAnim) cancelAnimationFrame(espAnim);
   if(espCvs) espCvs.remove();
-  espCvs = null; espCtx = null; espAnim = null;
+  espCvs=null; espCtx=null; espAnim=null;
 }
-
 function espDraw() {
   if(!M.esp.on && !M.tracers.on) { stopESP(); return; }
   espAnim = requestAnimationFrame(espDraw);
@@ -511,54 +652,43 @@ function espDraw() {
   espCvs.height = window.innerHeight;
   espCtx.clearRect(0,0,espCvs.width,espCvs.height);
   if(!G.injected) return;
-
   var players = game.getPlayers();
   var myPos = game.getPos(G.pid);
   if(!myPos) return;
-
   for(var i=0; i<players.length; i++) {
-    var p = players[i];
-    var sp = w2s(p.pos, myPos);
+    var p = players[i], sp = w2s(p.pos, myPos);
     if(!sp) continue;
-
     if(M.esp.on) {
-      var h = 90 / Math.max(p.dist,1);
-      var w = h * 0.5;
-      espCtx.strokeStyle = S.espColor;
-      espCtx.lineWidth = 2;
-      espCtx.strokeRect(sp.x-w/2, sp.y-h, w, h);
-      espCtx.fillStyle = '#fff';
-      espCtx.font = '11px monospace';
-      espCtx.textAlign = 'center';
-      espCtx.fillText(Math.round(p.dist)+'m', sp.x, sp.y+12);
+      var h=90/Math.max(p.dist,1), w=h*0.5;
+      espCtx.strokeStyle=S.espColor; espCtx.lineWidth=2;
+      espCtx.strokeRect(sp.x-w/2,sp.y-h,w,h);
+      espCtx.fillStyle='#fff'; espCtx.font='11px monospace'; espCtx.textAlign='center';
+      espCtx.fillText(Math.round(p.dist)+'m',sp.x,sp.y+12);
     }
     if(M.tracers.on) {
       espCtx.beginPath();
-      espCtx.moveTo(espCvs.width/2, espCvs.height);
-      espCtx.lineTo(sp.x, sp.y);
-      espCtx.strokeStyle = 'rgba(0,255,136,0.4)';
-      espCtx.lineWidth = 1;
+      espCtx.moveTo(espCvs.width/2,espCvs.height);
+      espCtx.lineTo(sp.x,sp.y);
+      espCtx.strokeStyle='rgba(0,255,136,0.4)'; espCtx.lineWidth=1;
       espCtx.stroke();
     }
   }
 }
-
-function w2s(wp, myPos) {
-  if(!G.noa || !G.noa.camera) return null;
-  var dx=wp[0]-myPos[0], dy=wp[1]-myPos[1], dz=wp[2]-myPos[2];
-  var cam = G.noa.camera;
-  var yaw = cam.heading||0, pitch = cam.pitch||0;
-  var rx = dx*Math.cos(-yaw) - dz*Math.sin(-yaw);
-  var rz = dx*Math.sin(-yaw) + dz*Math.cos(-yaw);
-  var ry = dy*Math.cos(-pitch) - rz*Math.sin(-pitch);
-  var rz2= dy*Math.sin(-pitch) + rz*Math.cos(-pitch);
-  if(rz2 <= 0.1) return null;
-  var fov = 70, aspect = window.innerWidth/window.innerHeight;
-  var sc = 1/Math.tan(fov/2*Math.PI/180);
-  var sx = (rx*sc/rz2/aspect+1)*window.innerWidth/2;
-  var sy = (-ry*sc/rz2+1)*window.innerHeight/2;
+function w2s(wp,myPos) {
+  if(!G.noa||!G.noa.camera) return null;
+  var dx=wp[0]-myPos[0],dy=wp[1]-myPos[1],dz=wp[2]-myPos[2];
+  var cam=G.noa.camera,yaw=cam.heading||0,pitch=cam.pitch||0;
+  var rx=dx*Math.cos(-yaw)-dz*Math.sin(-yaw);
+  var rz=dx*Math.sin(-yaw)+dz*Math.cos(-yaw);
+  var ry=dy*Math.cos(-pitch)-rz*Math.sin(-pitch);
+  var rz2=dy*Math.sin(-pitch)+rz*Math.cos(-pitch);
+  if(rz2<=0.1) return null;
+  var fov=70,aspect=window.innerWidth/window.innerHeight;
+  var sc=1/Math.tan(fov/2*Math.PI/180);
+  var sx=(rx*sc/rz2/aspect+1)*window.innerWidth/2;
+  var sy=(-ry*sc/rz2+1)*window.innerHeight/2;
   if(sx<-50||sx>window.innerWidth+50||sy<-50||sy>window.innerHeight+50) return null;
-  return {x:sx, y:sy};
+  return {x:sx,y:sy};
 }
 
 // ═══════════════════════════════════════
@@ -567,11 +697,9 @@ function w2s(wp, myPos) {
 var panel, statusEl, curCat='Combat';
 
 function createUI() {
-  var old = document.getElementById('bx-p');
-  if(old) old.remove();
-
-  var s = document.createElement('style');
-  s.textContent = '#bx-p{position:fixed!important;top:60px!important;right:8px!important;width:210px!important;'+
+  var old=document.getElementById('bx-p'); if(old) old.remove();
+  var s=document.createElement('style');
+  s.textContent='#bx-p{position:fixed!important;top:60px!important;right:8px!important;width:215px!important;'+
     'background:rgba(12,12,22,0.93)!important;border:1px solid rgba(0,255,136,0.25)!important;'+
     'border-radius:12px!important;z-index:2147483647!important;font-family:system-ui,sans-serif!important;'+
     'color:#ddd!important;font-size:13px!important;overflow:hidden!important;touch-action:none!important;'+
@@ -583,13 +711,14 @@ function createUI() {
     '#bx-st{padding:5px 12px!important;font-size:11px!important;color:#888!important;'+
     'border-bottom:1px solid rgba(255,255,255,0.05)!important}'+
     '#bx-tabs{display:flex!important;padding:3px!important;gap:2px!important;'+
-    'border-bottom:1px solid rgba(255,255,255,0.05)!important}'+
-    '.bxT{flex:1!important;padding:6px 0!important;text-align:center!important;font-size:11px!important;'+
-    'border-radius:6px!important;cursor:pointer!important;color:#888!important;background:0 0!important;border:0!important}'+
+    'border-bottom:1px solid rgba(255,255,255,0.05)!important;flex-wrap:wrap!important}'+
+    '.bxT{flex:1!important;padding:5px 0!important;text-align:center!important;font-size:10px!important;'+
+    'border-radius:6px!important;cursor:pointer!important;color:#888!important;background:0 0!important;'+
+    'border:0!important;min-width:48px!important}'+
     '.bxT.a{background:rgba(0,255,136,0.12)!important;color:#0f8!important}'+
-    '#bx-ms{padding:4px 6px 8px!important;max-height:280px!important;overflow-y:auto!important}'+
+    '#bx-ms{padding:4px 6px 8px!important;max-height:260px!important;overflow-y:auto!important}'+
     '.bxM{display:flex!important;align-items:center!important;justify-content:space-between!important;'+
-    'padding:7px 8px!important;margin:2px 0!important;border-radius:8px!important;background:rgba(255,255,255,0.03)!important}'+
+    'padding:6px 8px!important;margin:2px 0!important;border-radius:8px!important;background:rgba(255,255,255,0.03)!important}'+
     '.bxMi{flex:1!important}.bxMn{font-size:12px!important;font-weight:600!important;color:#ddd!important}'+
     '.bxMd{font-size:10px!important;color:#666!important;margin-top:1px!important}'+
     '.bxG{width:38px!important;height:20px!important;border-radius:10px!important;'+
@@ -599,117 +728,80 @@ function createUI() {
     '.bxG::after{content:""!important;position:absolute!important;top:2px!important;left:2px!important;'+
     'width:16px!important;height:16px!important;border-radius:50%!important;background:#fff!important;'+
     'transition:transform .2s!important}.bxG.on::after{transform:translateX(18px)!important}'+
-    '.bxMin{background:0 0!important;border:0!important;color:#888!important;font-size:18px!important;cursor:pointer!important}'+
+    '.bxMin{background:0 0!important;border:0!important;color:#888!important;font-size:18px!important;'+
+    'cursor:pointer!important;padding:0 4px!important}'+
     '#bx-ms::-webkit-scrollbar{width:3px!important}'+
     '#bx-ms::-webkit-scrollbar-thumb{background:rgba(0,255,136,0.3)!important;border-radius:2px!important}'+
     '.bxC #bx-tabs,.bxC #bx-ms,.bxC #bx-st{display:none!important}';
   document.head.appendChild(s);
 
-  panel = document.createElement('div');
-  panel.id = 'bx-p';
+  panel=document.createElement('div'); panel.id='bx-p';
+  var hdr=document.createElement('div'); hdr.className='bxH';
+  hdr.innerHTML='<span>BX v4</span>';
+  var mb=document.createElement('button'); mb.className='bxMin'; mb.textContent='−';
+  mb.onclick=function(e){ e.stopPropagation(); panel.classList.toggle('bxC');
+    mb.textContent=panel.classList.contains('bxC')?'+':'−'; };
+  hdr.appendChild(mb); panel.appendChild(hdr);
 
-  // Header
-  var hdr = document.createElement('div');
-  hdr.className = 'bxH';
-  hdr.innerHTML = '<span>BX v3.1</span>';
-  var mb = document.createElement('button');
-  mb.className = 'bxMin';
-  mb.textContent = '−';
-  mb.onclick = function(e){
-    e.stopPropagation();
-    panel.classList.toggle('bxC');
-    mb.textContent = panel.classList.contains('bxC') ? '+' : '−';
-  };
-  hdr.appendChild(mb);
-  panel.appendChild(hdr);
+  statusEl=document.createElement('div'); statusEl.id='bx-st';
+  statusEl.textContent='⏳ Injecting...'; panel.appendChild(statusEl);
 
-  // Status
-  statusEl = document.createElement('div');
-  statusEl.id = 'bx-st';
-  statusEl.textContent = '⏳ Injecting...';
-  panel.appendChild(statusEl);
-
-  // Tabs
-  var tabs = document.createElement('div');
-  tabs.id = 'bx-tabs';
-  ['Combat','Move','Render'].forEach(function(cat){
-    var t = document.createElement('button');
-    t.className = 'bxT' + (cat===curCat?' a':'');
-    t.textContent = cat;
-    t.onclick = function(){
-      curCat = cat;
+  var tabs=document.createElement('div'); tabs.id='bx-tabs';
+  ['Combat','Move','Render','Safety'].forEach(function(cat){
+    var t=document.createElement('button');
+    t.className='bxT'+(cat===curCat?' a':'');
+    t.textContent=cat;
+    t.onclick=function(){ curCat=cat;
       tabs.querySelectorAll('.bxT').forEach(function(b){b.classList.remove('a');});
-      t.classList.add('a');
-      renderMods();
-    };
+      t.classList.add('a'); renderMods(); };
     tabs.appendChild(t);
   });
   panel.appendChild(tabs);
 
-  var ms = document.createElement('div');
-  ms.id = 'bx-ms';
+  var ms=document.createElement('div'); ms.id='bx-ms';
   panel.appendChild(ms);
-
   document.body.appendChild(panel);
   renderMods();
-  makeDrag(panel, hdr);
+  makeDrag(panel,hdr);
 }
 
 function renderMods() {
-  var el = document.getElementById('bx-ms');
-  if(!el) return;
-  el.innerHTML = '';
-  var keys = Object.keys(M);
-  for(var i=0; i<keys.length; i++){
-    var k=keys[i], m=M[k];
-    if(m.cat!==curCat) continue;
-    var row = document.createElement('div');
-    row.className = 'bxM';
-    var info = document.createElement('div');
-    info.className = 'bxMi';
-    info.innerHTML = '<div class="bxMn">'+m.label+'</div><div class="bxMd">'+m.desc+'</div>';
+  var el=document.getElementById('bx-ms'); if(!el) return;
+  el.innerHTML='';
+  var keys=Object.keys(M);
+  for(var i=0;i<keys.length;i++){
+    var k=keys[i],m=M[k]; if(m.cat!==curCat) continue;
+    var row=document.createElement('div'); row.className='bxM';
+    var info=document.createElement('div'); info.className='bxMi';
+    info.innerHTML='<div class="bxMn">'+m.label+'</div><div class="bxMd">'+m.desc+'</div>';
     row.appendChild(info);
-    var btn = document.createElement('button');
-    btn.className = 'bxG'+(m.on?' on':'');
-    (function(key, b){
-      b.onclick = function(){
-        M[key].on = !M[key].on;
-        b.classList.toggle('on', M[key].on);
-        if(key==='esp'||key==='tracers'){
-          if(M.esp.on||M.tracers.on) startESP(); else stopESP();
-        }
+    var btn=document.createElement('button');
+    btn.className='bxG'+(m.on?' on':'');
+    (function(key,b){
+      b.onclick=function(){
+        M[key].on=!M[key].on; b.classList.toggle('on',M[key].on);
+        if(key==='esp'||key==='tracers'){ if(M.esp.on||M.tracers.on) startESP(); else stopESP(); }
       };
-    })(k, btn);
-    row.appendChild(btn);
-    el.appendChild(row);
+    })(k,btn);
+    row.appendChild(btn); el.appendChild(row);
   }
 }
 
 function updateStatus(msg) {
   if(!statusEl) return;
-  if(msg) { statusEl.textContent = msg; return; }
-  if(G.injected) {
-    statusEl.textContent = '✓ ' + G.method + ' | #' + G.pid;
-    statusEl.style.color = '#0f8';
+  if(msg){ statusEl.textContent=msg; return; }
+  if(G.injected){
+    statusEl.textContent='✓ '+G.method+' | #'+G.pid;
+    statusEl.style.color='#0f8';
   }
 }
 
-function makeDrag(el, handle) {
+function makeDrag(el,handle) {
   var sx,sy,ox,oy,dragging=false;
-  function start(e){
-    dragging=true;
-    var t=e.touches?e.touches[0]:e;
-    sx=t.clientX; sy=t.clientY;
-    ox=el.offsetLeft; oy=el.offsetTop;
-    e.preventDefault();
-  }
-  function move(e){
-    if(!dragging) return;
-    var t=e.touches?e.touches[0]:e;
-    el.style.left=(ox+t.clientX-sx)+'px';
-    el.style.top=(oy+t.clientY-sy)+'px';
-    el.style.right='auto';
-  }
+  function start(e){ dragging=true; var t=e.touches?e.touches[0]:e;
+    sx=t.clientX;sy=t.clientY;ox=el.offsetLeft;oy=el.offsetTop;e.preventDefault(); }
+  function move(e){ if(!dragging)return; var t=e.touches?e.touches[0]:e;
+    el.style.left=(ox+t.clientX-sx)+'px';el.style.top=(oy+t.clientY-sy)+'px';el.style.right='auto'; }
   function end(){ dragging=false; }
   handle.addEventListener('touchstart',start,{passive:false});
   handle.addEventListener('mousedown',start);
@@ -724,34 +816,30 @@ function makeDrag(el, handle) {
 // ═══════════════════════════════════════
 function boot() {
   createUI();
+  hookFnCall(); // passive hook for future noa refs
 
-  // Start fn.call hook immediately (passive, catches future noa refs)
-  hookFnCall();
-
-  // Try injection methods with retry
-  var attempts = 0;
-  var maxAttempts = 60; // 30 seconds
-
+  var attempts = 0, maxAttempts = 60;
   function tryInject() {
     attempts++;
     if(G.injected) return;
+    updateStatus('⏳ Injecting... ('+attempts+'/'+maxAttempts+')');
 
-    updateStatus('⏳ Injecting... (' + attempts + ')');
-
-    // Try all methods each pass
-    if(hookWebpackChunk()) return;
-    if(hookWebpackDescriptor()) return;
+    // Try descriptor scan first (most reliable post-load)
+    if(hookDescriptor()) return;
+    // Then try named chunk array
+    if(hookChunk()) return;
+    // Then try window scan
     if(scanWindow()) return;
 
     if(attempts < maxAttempts) {
       setTimeout(tryInject, 500);
     } else {
-      updateStatus('✗ Failed — rejoin game & reload');
+      updateStatus('✗ Failed — rejoin & reload');
+      statusEl.style.color = '#f44';
     }
   }
-
-  // Start trying immediately
-  tryInject();
+  // Small delay to let game finish loading
+  setTimeout(tryInject, 300);
 }
 
 if(document.readyState==='loading') {
@@ -759,5 +847,4 @@ if(document.readyState==='loading') {
 } else {
   boot();
 }
-
 })();
