@@ -139,13 +139,25 @@ function getTargets(){
   return targets;
 }
 
+var isMobile=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
 function fireMouseEvent(type, btn){
   var targets=getTargets();
   var cx=window.innerWidth/2, cy=window.innerHeight/2;
   for(var i=0;i<targets.length;i++){
     try{
+      // Mouse event (desktop / pointer lock)
       targets[i].dispatchEvent(new MouseEvent(type,{
         button:btn, buttons:btn===0?1:2,
+        which:btn+1,
+        clientX:cx, clientY:cy,
+        screenX:cx, screenY:cy,
+        bubbles:true, cancelable:true, view:window
+      }));
+      // Pointer event (some engines listen for these)
+      targets[i].dispatchEvent(new PointerEvent(type.replace('mouse','pointer'),{
+        button:btn, buttons:btn===0?1:2,
+        which:btn+1, pointerId:1, pointerType:isMobile?'touch':'mouse',
         clientX:cx, clientY:cy,
         screenX:cx, screenY:cy,
         bubbles:true, cancelable:true, view:window
@@ -154,9 +166,30 @@ function fireMouseEvent(type, btn){
   }
 }
 
+function fireTouchEvent(type){
+  var targets=getTargets();
+  var cx=window.innerWidth/2, cy=window.innerHeight/2;
+  var touch;
+  try{touch=new Touch({identifier:1,target:targets[0]||document,clientX:cx,clientY:cy,screenX:cx,screenY:cy});}catch(e){return;}
+  for(var i=0;i<targets.length;i++){
+    try{
+      targets[i].dispatchEvent(new TouchEvent(type,{
+        touches:type==='touchend'?[]:[touch],
+        changedTouches:[touch],
+        targetTouches:type==='touchend'?[]:[touch],
+        bubbles:true, cancelable:true, view:window
+      }));
+    }catch(e){}
+  }
+}
+
 function simClick(){
   fireMouseEvent('mousedown',0);
-  setTimeout(function(){fireMouseEvent('mouseup',0);},30+Math.random()*25);
+  if(isMobile) fireTouchEvent('touchstart');
+  setTimeout(function(){
+    fireMouseEvent('mouseup',0);
+    if(isMobile) fireTouchEvent('touchend');
+  },30+Math.random()*25);
 }
 
 function simRightClick(){
@@ -396,19 +429,18 @@ function genAlt(){
 }
 
 // ═══════════════════════════════════════════
-//  AUTO ANCHOR (place anchor → charge with glowstone x4)
+//  AUTO ANCHOR (place anchor → place glowstone on top → repeat)
 // ═══════════════════════════════════════════
 
-// Look down → select anchor → place → select glowstone → right-click x4 to charge → repeat
 var anchorPhase=0;
 
 function startAutoAnchor(){
   anchorPhase=0;
-  var spd=CFG.ANCHOR_SPEED;
   function anchorTick(){
     if(!F.autoAnchor) return;
+    var spd=CFG.ANCHOR_SPEED; // read live so slider changes take effect
     switch(anchorPhase){
-      case 0: // look down & select anchor slot
+      case 0: // select anchor slot
         simSlot(CFG.ANCHOR_SLOT);
         anchorPhase=1;
         T.anchor=setTimeout(anchorTick, spd);
@@ -418,34 +450,15 @@ function startAutoAnchor(){
         anchorPhase=2;
         T.anchor=setTimeout(anchorTick, spd);
         break;
-      case 2: // select glowstone
+      case 2: // select glowstone slot
         simSlot(CFG.GLOW_SLOT);
         anchorPhase=3;
         T.anchor=setTimeout(anchorTick, spd);
         break;
-      case 3: // charge 1
+      case 3: // place glowstone on anchor
         simRightClick();
-        anchorPhase=4;
-        T.anchor=setTimeout(anchorTick, spd*0.6);
-        break;
-      case 4: // charge 2
-        simRightClick();
-        anchorPhase=5;
-        T.anchor=setTimeout(anchorTick, spd*0.6);
-        break;
-      case 5: // charge 3
-        simRightClick();
-        anchorPhase=6;
-        T.anchor=setTimeout(anchorTick, spd*0.6);
-        break;
-      case 6: // charge 4 — fully charged, now explode (left-click)
-        simRightClick();
-        anchorPhase=7;
+        anchorPhase=0; // loop back
         T.anchor=setTimeout(anchorTick, spd);
-        break;
-      case 7: // back to anchor slot → restart
-        anchorPhase=0;
-        T.anchor=setTimeout(anchorTick, spd*0.5);
         break;
     }
   }
