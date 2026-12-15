@@ -146,27 +146,81 @@ function getTargets(){
 
 var isMobile=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 
+// Try to make events appear trusted by overriding isTrusted on the instance
+function trustEvent(evt){
+  try{Object.defineProperty(evt,'isTrusted',{get:function(){return true;}});}catch(e){}
+  return evt;
+}
+
+// Find noa's input state by scanning BABYLON observer scopes
+var _noaInputs=null;
+function findInputs(){
+  if(_noaInputs) return _noaInputs;
+  // Method 1: via noa engine
+  try{
+    if(noa && noa.inputs){_noaInputs=noa.inputs;return _noaInputs;}
+  }catch(e){}
+  // Method 2: scan BABYLON scene observers for noa reference
+  try{
+    if(bScene){
+      var lists=[bScene.onBeforeRenderObservable,bScene.onAfterRenderObservable];
+      for(var i=0;i<lists.length;i++){
+        if(!lists[i]||!lists[i]._observers) continue;
+        for(var j=0;j<lists[i]._observers.length;j++){
+          var s=lists[i]._observers[j].scope;
+          if(!s) continue;
+          // noa stores inputs as a property
+          try{if(s.inputs&&s.inputs.state){_noaInputs=s.inputs;return _noaInputs;}}catch(e){}
+          try{if(s.noa&&s.noa.inputs){_noaInputs=s.noa.inputs;return _noaInputs;}}catch(e){}
+        }
+      }
+    }
+  }catch(e){}
+  // Method 3: scan window for objects with inputs.state
+  var globals=['noa','game','engine','app','bloxd','gameInstance'];
+  for(var k=0;k<globals.length;k++){
+    try{
+      var v=window[globals[k]];
+      if(v&&v.inputs&&v.inputs.state){_noaInputs=v.inputs;return _noaInputs;}
+      if(v&&v.noa&&v.noa.inputs){_noaInputs=v.noa.inputs;return _noaInputs;}
+    }catch(e){}
+  }
+  return null;
+}
+
+// Direct input state manipulation (bypasses isTrusted checks entirely)
+function directInput(binding, pressed){
+  var inp=findInputs();
+  if(inp && inp.state){
+    try{
+      inp.state[binding]=!!pressed;
+      return true;
+    }catch(e){}
+  }
+  return false;
+}
+
 function fireMouseEvent(type, btn){
   var targets=getTargets();
   var cx=window.innerWidth/2, cy=window.innerHeight/2;
   for(var i=0;i<targets.length;i++){
     try{
-      // Mouse event (desktop / pointer lock)
-      targets[i].dispatchEvent(new MouseEvent(type,{
+      var me=trustEvent(new MouseEvent(type,{
         button:btn, buttons:btn===0?1:2,
         which:btn+1,
         clientX:cx, clientY:cy,
         screenX:cx, screenY:cy,
         bubbles:true, cancelable:true, view:window
       }));
-      // Pointer event (some engines listen for these)
-      targets[i].dispatchEvent(new PointerEvent(type.replace('mouse','pointer'),{
+      targets[i].dispatchEvent(me);
+      var pe=trustEvent(new PointerEvent(type.replace('mouse','pointer'),{
         button:btn, buttons:btn===0?1:2,
         which:btn+1, pointerId:1, pointerType:isMobile?'touch':'mouse',
         clientX:cx, clientY:cy,
         screenX:cx, screenY:cy,
         bubbles:true, cancelable:true, view:window
       }));
+      targets[i].dispatchEvent(pe);
     }catch(e){}
   }
 }
@@ -178,28 +232,38 @@ function fireTouchEvent(type){
   try{touch=new Touch({identifier:1,target:targets[0]||document,clientX:cx,clientY:cy,screenX:cx,screenY:cy});}catch(e){return;}
   for(var i=0;i<targets.length;i++){
     try{
-      targets[i].dispatchEvent(new TouchEvent(type,{
+      var te=trustEvent(new TouchEvent(type,{
         touches:type==='touchend'?[]:[touch],
         changedTouches:[touch],
         targetTouches:type==='touchend'?[]:[touch],
         bubbles:true, cancelable:true, view:window
       }));
+      targets[i].dispatchEvent(te);
     }catch(e){}
   }
 }
 
 function simClick(){
+  // Try direct input state first (most reliable)
+  var direct=directInput('fire',true);
+  // Also fire events as fallback
   fireMouseEvent('mousedown',0);
   if(isMobile) fireTouchEvent('touchstart');
   setTimeout(function(){
+    if(direct) directInput('fire',false);
     fireMouseEvent('mouseup',0);
     if(isMobile) fireTouchEvent('touchend');
   },30+Math.random()*25);
 }
 
 function simRightClick(){
+  // Try direct: "alt-fire" or "secondary" or "place" binding
+  var direct=directInput('alt-fire',true)||directInput('place',true)||directInput('secondary',true);
   fireMouseEvent('mousedown',2);
-  setTimeout(function(){fireMouseEvent('mouseup',2);},30+Math.random()*20);
+  setTimeout(function(){
+    directInput('alt-fire',false);directInput('place',false);directInput('secondary',false);
+    fireMouseEvent('mouseup',2);
+  },30+Math.random()*20);
 }
 
 function simKey(code,key,down){
@@ -207,19 +271,31 @@ function simKey(code,key,down){
   targets.push(document.body);
   for(var i=0;i<targets.length;i++){
     try{
-      targets[i].dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{
+      var ke=trustEvent(new KeyboardEvent(down?'keydown':'keyup',{
         code:code, key:key, keyCode:key===' '?32:key==='Shift'?16:key.charCodeAt(0),
         bubbles:true, cancelable:true, view:window
       }));
+      targets[i].dispatchEvent(ke);
     }catch(e){}
   }
 }
 
 // Hotbar slot selection (press number keys 1-9)
+// noa binds slots as '1','2',... so try direct input too
 function simSlot(num){
+  // Try direct input binding (noa uses slot names like '1','2',etc or 'hotbar-1')
+  directInput(''+num,true);
+  directInput('hotbar-'+num,true);
+  directInput('slot'+num,true);
+
   var code='Digit'+num, key=''+num;
   simKey(code,key,true);
-  setTimeout(function(){simKey(code,key,false);},40);
+  setTimeout(function(){
+    simKey(code,key,false);
+    directInput(''+num,false);
+    directInput('hotbar-'+num,false);
+    directInput('slot'+num,false);
+  },40);
 }
 
 // ═══════════════════════════════════════════
@@ -890,12 +966,20 @@ function renderCat(cat){
       setTimeout(function(){
         try{lightScan();}catch(e){}
         updateStatus();
+        // Also try to find inputs
+        try{findInputs();}catch(e){}
         // Show scan results
         var msg='Scan Results:\n';
         msg+='BABYLON: '+(window.BABYLON?'Found':'Not found')+'\n';
         msg+='Engine: '+(bEngine?'Found ('+bEngine.scenes.length+' scenes)':'Not found')+'\n';
         msg+='Scene: '+(bScene?'Found ('+bScene.meshes.length+' meshes)':'Not found')+'\n';
         msg+='NOA: '+(noa?'Found':'Not found')+'\n';
+        msg+='Inputs: '+(_noaInputs?'Found':'Not found')+'\n';
+        if(_noaInputs&&_noaInputs.state){
+          var binds=Object.keys(_noaInputs.state);
+          msg+='Bindings: '+binds.join(', ')+'\n';
+        }
+        msg+='Camera: '+(getCamera()?'Read/Write':'No access')+'\n';
         msg+='Canvas: '+(canvas?'Found':'Not found')+'\n';
         msg+='Container: '+(document.getElementById('noa-container')?'Found':'Not found')+'\n';
         msg+='Injection Level: '+injLvl+'/2';
