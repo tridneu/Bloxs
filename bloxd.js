@@ -1,5 +1,5 @@
-// BX Client v4.0 — Bloxd.io
-// Anti-ban Proxy hooks, auto anchor/cart/mace, robust injection
+// BX Client v4.1 — Bloxd.io
+// Anti-ban Proxy hooks, auto anchor/cart/mace, alt gen, robust injection
 (function(){
 'use strict';
 if(window.__bx4) return;
@@ -69,7 +69,8 @@ var M = {
   tracers:    {on:false, label:'Tracers',       cat:'Render', desc:'Lines to players'},
   fullBright: {on:false, label:'Full Bright',   cat:'Render', desc:'No darkness'},
   // Safety
-  antiBan:    {on:true,  label:'Anti Ban',      cat:'Safety', desc:'Bypass detection'}
+  antiBan:    {on:true,  label:'Anti Ban',      cat:'Safety', desc:'Bypass detection'},
+  altGen:     {on:false, label:'Alt Gen',        cat:'Safety', desc:'Generate alt name', isBtn:true}
 };
 
 var S = {
@@ -85,6 +86,55 @@ var S = {
   abRotSmooth: 0.1,
   abMaxAPS: 5
 };
+
+// ═══════════════════════════════════════
+// ALT ACCOUNT GENERATOR
+// ═══════════════════════════════════════
+var altWords = ['Shadow','Dark','Ice','Fire','Storm','Nova','Blaze','Frost','Ghost','Void',
+  'Neon','Flux','Bolt','Drift','Edge','Hex','Jinx','Kite','Lynx','Onyx','Pixel','Raze',
+  'Sage','Vex','Warp','Xeno','Zap','Arc','Byte','Crux','Dusk','Echo','Fang','Grim'];
+
+function genAltName() {
+  var w1 = altWords[Math.floor(Math.random()*altWords.length)];
+  var w2 = altWords[Math.floor(Math.random()*altWords.length)];
+  var num = Math.floor(Math.random()*999);
+  return w1 + w2 + num;
+}
+
+function applyAlt() {
+  var name = genAltName();
+  // Try to set the name in the game's name input
+  var applied = false;
+
+  // Method 1: Find the name input field on the main menu
+  var inputs = document.querySelectorAll('input[type="text"], input[placeholder*="name" i], input[placeholder*="Name" i]');
+  for(var i=0; i<inputs.length; i++) {
+    var inp = inputs[i];
+    if(inp.offsetParent !== null) { // visible
+      var nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      nativeSetter.call(inp, name);
+      inp.dispatchEvent(new Event('input', {bubbles:true}));
+      inp.dispatchEvent(new Event('change', {bubbles:true}));
+      applied = true;
+      break;
+    }
+  }
+
+  // Method 2: Try localStorage (bloxd stores name there)
+  try {
+    localStorage.setItem('playerName', name);
+    localStorage.setItem('bloxd_playerName', name);
+    localStorage.setItem('name', name);
+  } catch(e){}
+
+  // Show the generated name
+  if(statusEl) {
+    statusEl.textContent = '✓ Alt: ' + name;
+    statusEl.style.color = '#ff0';
+    setTimeout(function(){ updateStatus(); }, 3000);
+  }
+  console.log('[BX] Alt generated: ' + name + (applied ? ' (applied to input)' : ' (saved to localStorage - refresh to use)'));
+}
 
 // ═══════════════════════════════════════
 // GAME API
@@ -737,7 +787,7 @@ function createUI() {
 
   panel=document.createElement('div'); panel.id='bx-p';
   var hdr=document.createElement('div'); hdr.className='bxH';
-  hdr.innerHTML='<span>BX v4</span>';
+  hdr.innerHTML='<span>BX v4.1</span>';
   var mb=document.createElement('button'); mb.className='bxMin'; mb.textContent='−';
   mb.onclick=function(e){ e.stopPropagation(); panel.classList.toggle('bxC');
     mb.textContent=panel.classList.contains('bxC')?'+':'−'; };
@@ -775,15 +825,31 @@ function renderMods() {
     var info=document.createElement('div'); info.className='bxMi';
     info.innerHTML='<div class="bxMn">'+m.label+'</div><div class="bxMd">'+m.desc+'</div>';
     row.appendChild(info);
-    var btn=document.createElement('button');
-    btn.className='bxG'+(m.on?' on':'');
-    (function(key,b){
-      b.onclick=function(){
-        M[key].on=!M[key].on; b.classList.toggle('on',M[key].on);
-        if(key==='esp'||key==='tracers'){ if(M.esp.on||M.tracers.on) startESP(); else stopESP(); }
-      };
-    })(k,btn);
-    row.appendChild(btn); el.appendChild(row);
+
+    if(m.isBtn) {
+      // Action button (like Alt Gen)
+      var ab=document.createElement('button');
+      ab.style.cssText='background:rgba(0,255,136,0.2)!important;color:#0f8!important;border:1px solid rgba(0,255,136,0.3)!important;'+
+        'border-radius:6px!important;padding:4px 10px!important;font-size:11px!important;cursor:pointer!important;flex-shrink:0!important';
+      ab.textContent='GO';
+      (function(key){
+        ab.onclick=function(){
+          if(key==='altGen') applyAlt();
+        };
+      })(k);
+      row.appendChild(ab);
+    } else {
+      var btn=document.createElement('button');
+      btn.className='bxG'+(m.on?' on':'');
+      (function(key,b){
+        b.onclick=function(){
+          M[key].on=!M[key].on; b.classList.toggle('on',M[key].on);
+          if(key==='esp'||key==='tracers'){ if(M.esp.on||M.tracers.on) startESP(); else stopESP(); }
+        };
+      })(k,btn);
+      row.appendChild(btn);
+    }
+    el.appendChild(row);
   }
 }
 
