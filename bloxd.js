@@ -28,18 +28,18 @@ var F={
 };
 
 var FEATS={
-  autoClick: ['Combat','Auto Click',0,'Auto left-click attack'],
-  killAura:  ['Combat','Kill Aura',0,'AoE attack (better w/ NOA)'],
-  triggerBot:['Combat','Trigger Bot',0,'Click on target detection'],
-  aimbot:    ['Combat','Aimbot',2,'Snap aim to nearest player'],
-  autoMace:  ['Combat','Auto Mace',0,'Timed mace swing'],
+  autoClick: ['Combat','Auto Click',0,'Rapid left-click attack'],
+  killAura:  ['Combat','Kill Aura',0,'Auto-attack nearby players'],
+  triggerBot:['Combat','Trigger Bot',0,'Auto swing when aimed at player'],
+  aimbot:    ['Combat','Aimbot',2,'Lock aim to nearest player'],
+  autoMace:  ['Combat','Auto Mace',0,'Timed mace slam attacks'],
   speed:     ['Move','Speed',2,'Move speed increase'],
   autoSprint:['Move','Auto Sprint',0,'Hold sprint always'],
   infJump:   ['Move','Inf Jump',0,'Rapid jump spam'],
   noFall:    ['Move','No Fall',2,'No fall damage'],
   scaffold:  ['Move','Scaffold',2,'Auto bridge building'],
-  autoAnchor:['Move','Auto Anchor',0,'Auto right-click (anchor)'],
-  autoCart:  ['Move','Auto Cart',0,'Auto right-click (cart)'],
+  autoAnchor:['Move','Auto Anchor',0,'Auto place anchor+glowstone'],
+  autoCart:  ['Move','Auto Cart',0,'Auto enter/use minecarts'],
   esp:       ['Render','ESP',1,'Highlight players'],
   tracers:   ['Render','Tracers',1,'Lines to players'],
   fullBright:['Render','Full Bright',0,'Max brightness'],
@@ -122,42 +122,63 @@ function lightScan(){
 //  INPUT SIMULATION
 // ═══════════════════════════════════════════
 
-function simClick(){
-  var c=canvas;if(!c){findCanvas();c=canvas;}if(!c) return;
-  var r=c.getBoundingClientRect();
-  var cx=r.left+r.width/2, cy=r.top+r.height/2;
-  try{
-    c.dispatchEvent(new PointerEvent('pointerdown',{button:0,clientX:cx,clientY:cy,bubbles:true,cancelable:true,view:window,pointerId:1,pointerType:'mouse'}));
-    setTimeout(function(){
-      c.dispatchEvent(new PointerEvent('pointerup',{button:0,clientX:cx,clientY:cy,bubbles:true,cancelable:true,view:window,pointerId:1,pointerType:'mouse'}));
-    },30+Math.random()*25);
-  }catch(e){
+// noa-engine listens on the container element (#noa-container) for mouse events.
+// When pointer is locked, events go to the locked element.
+// We dispatch on: container, canvas, AND document to cover all cases.
+
+function getTargets(){
+  if(!canvas) findCanvas();
+  var container=document.getElementById('noa-container');
+  var targets=[];
+  if(container) targets.push(container);
+  if(canvas && canvas!==container) targets.push(canvas);
+  targets.push(document);
+  return targets;
+}
+
+function fireMouseEvent(type, btn){
+  var targets=getTargets();
+  var cx=window.innerWidth/2, cy=window.innerHeight/2;
+  for(var i=0;i<targets.length;i++){
     try{
-      c.dispatchEvent(new MouseEvent('mousedown',{button:0,clientX:cx,clientY:cy,bubbles:true,view:window}));
-      setTimeout(function(){
-        c.dispatchEvent(new MouseEvent('mouseup',{button:0,clientX:cx,clientY:cy,bubbles:true,view:window}));
-      },30);
-    }catch(e2){}
+      targets[i].dispatchEvent(new MouseEvent(type,{
+        button:btn, buttons:btn===0?1:2,
+        clientX:cx, clientY:cy,
+        screenX:cx, screenY:cy,
+        bubbles:true, cancelable:true, view:window
+      }));
+    }catch(e){}
   }
 }
 
+function simClick(){
+  fireMouseEvent('mousedown',0);
+  setTimeout(function(){fireMouseEvent('mouseup',0);},30+Math.random()*25);
+}
+
 function simRightClick(){
-  var c=canvas;if(!c) return;
-  var r=c.getBoundingClientRect();
-  var cx=r.left+r.width/2, cy=r.top+r.height/2;
-  try{
-    c.dispatchEvent(new PointerEvent('pointerdown',{button:2,clientX:cx,clientY:cy,bubbles:true,cancelable:true,view:window,pointerId:1}));
-    setTimeout(function(){
-      c.dispatchEvent(new PointerEvent('pointerup',{button:2,clientX:cx,clientY:cy,bubbles:true,cancelable:true,view:window,pointerId:1}));
-    },30);
-  }catch(e){}
+  fireMouseEvent('mousedown',2);
+  setTimeout(function(){fireMouseEvent('mouseup',2);},30+Math.random()*20);
 }
 
 function simKey(code,key,down){
-  var tgt=canvas||document.activeElement||document.body;
-  try{
-    tgt.dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{code:code,key:key,bubbles:true,cancelable:true,view:window}));
-  }catch(e){}
+  var targets=getTargets();
+  targets.push(document.body);
+  for(var i=0;i<targets.length;i++){
+    try{
+      targets[i].dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{
+        code:code, key:key, keyCode:key===' '?32:key==='Shift'?16:key.charCodeAt(0),
+        bubbles:true, cancelable:true, view:window
+      }));
+    }catch(e){}
+  }
+}
+
+// Hotbar slot selection (press number keys 1-9)
+function simSlot(num){
+  var code='Digit'+num, key=''+num;
+  simKey(code,key,true);
+  setTimeout(function(){simKey(code,key,false);},40);
 }
 
 // ═══════════════════════════════════════════
@@ -372,6 +393,47 @@ function genAlt(){
 }
 
 // ═══════════════════════════════════════════
+//  AUTO ANCHOR (anchor + glowstone pattern)
+// ═══════════════════════════════════════════
+
+// Pattern: select anchor slot → place → select glowstone slot → place on top
+// Repeats to build the respawn anchor pattern
+var anchorPhase=0;
+var anchorSlots={anchor:'2',glow:'3'}; // hotbar slots (changeable)
+
+function startAutoAnchor(){
+  anchorPhase=0;
+  T.anchor=setInterval(function(){
+    switch(anchorPhase){
+      case 0: // select anchor slot
+        simSlot(anchorSlots.anchor);
+        anchorPhase=1;
+        break;
+      case 1: // place anchor
+        simRightClick();
+        anchorPhase=2;
+        break;
+      case 2: // select glowstone slot
+        simSlot(anchorSlots.glow);
+        anchorPhase=3;
+        break;
+      case 3: // charge anchor with glowstone (right-click x4)
+        simRightClick();
+        setTimeout(function(){simRightClick();},80+Math.random()*40);
+        setTimeout(function(){simRightClick();},180+Math.random()*40);
+        setTimeout(function(){simRightClick();},280+Math.random()*40);
+        anchorPhase=0;
+        break;
+    }
+  },350+Math.random()*100);
+}
+
+function stopAutoAnchor(){
+  clearInterval(T.anchor);
+  anchorPhase=0;
+}
+
+// ═══════════════════════════════════════════
 //  FEATURE DISPATCH
 // ═══════════════════════════════════════════
 
@@ -384,8 +446,8 @@ function startFeat(k){
     case 'speed': enableSpeed();break;
     case 'noFall': enableNoFall();break;
     case 'scaffold': enableScaffold();break;
-    case 'autoAnchor': T.anchor=setInterval(simRightClick,500);break;
-    case 'autoCart': T.cart=setInterval(simRightClick,500);break;
+    case 'autoAnchor': startAutoAnchor();break;
+    case 'autoCart': T.cart=setInterval(function(){simRightClick();},400+Math.random()*200);break;
     case 'aimbot': enableAimbot();break;
     case 'esp': enableESP();break;
     case 'tracers': enableTracers();break;
@@ -403,7 +465,7 @@ function stopFeat(k){
     case 'speed': disableSpeed();break;
     case 'noFall': disableNoFall();break;
     case 'scaffold': disableScaffold();break;
-    case 'autoAnchor': clearInterval(T.anchor);break;
+    case 'autoAnchor': stopAutoAnchor();break;
     case 'autoCart': clearInterval(T.cart);break;
     case 'aimbot': disableAimbot();break;
     case 'esp': disableESP();break;
@@ -567,6 +629,18 @@ function renderCat(cat){
       setTimeout(function(){
         try{lightScan();}catch(e){}
         updateStatus();
+        // Show scan results
+        var msg='Scan Results:\n';
+        msg+='BABYLON: '+(window.BABYLON?'Found':'Not found')+'\n';
+        msg+='Engine: '+(bEngine?'Found ('+bEngine.scenes.length+' scenes)':'Not found')+'\n';
+        msg+='Scene: '+(bScene?'Found ('+bScene.meshes.length+' meshes)':'Not found')+'\n';
+        msg+='NOA: '+(noa?'Found':'Not found')+'\n';
+        msg+='Canvas: '+(canvas?'Found':'Not found')+'\n';
+        msg+='Container: '+(document.getElementById('noa-container')?'Found':'Not found')+'\n';
+        msg+='Injection Level: '+injLvl+'/2';
+        scanBtn.textContent='Scan Complete';
+        alert(msg);
+        setTimeout(function(){scanBtn.textContent='Scan for Engine';},1500);
         renderCat('Util');
       },100);
     });
@@ -575,7 +649,7 @@ function renderCat(cat){
     // Info
     var inf=document.createElement('div');
     inf.style.cssText='padding:8px;margin-top:4px;font-size:10px;color:rgba(255,255,255,0.3);border-top:1px solid rgba(255,255,255,0.06)';
-    inf.textContent='Lvl '+injLvl+'/2 | BABYLON:'+(bEngine?'Y':'N')+' | NOA:'+(noa?'Y':'N')+' | Canvas:'+(canvas?'Y':'N');
+    inf.textContent='Lvl '+injLvl+'/2 | BAB:'+(bEngine?'Y':'N')+' | NOA:'+(noa?'Y':'N')+' | Canvas:'+(canvas?'Y':'N')+' | Container:'+(document.getElementById('noa-container')?'Y':'N');
     body.appendChild(inf);
   }
 }
