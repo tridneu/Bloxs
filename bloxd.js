@@ -15,7 +15,8 @@ var CFG = {
   ANCHOR_SLOT:'2', GLOW_SLOT:'3', // hotbar slots
   CART_BOW_SLOT:'1', CART_RAIL_SLOT:'4', CART_CART_SLOT:'5', // hotbar slots
   CART_SPEED:60, // ms between cart steps (lower=faster)
-  CART_CHARGE:80 // ms bow charge (barely pull back)
+  CART_CHARGE:100, // ms bow charge (barely pull back)
+  CART_COOLDOWN:400 // ms between full combos
 };
 
 // ═══════════════════════════════════════════
@@ -44,7 +45,7 @@ var FEATS={
   noFall:    ['Move','No Fall',2,'No fall damage'],
   scaffold:  ['Move','Scaffold',2,'Auto bridge building'],
   autoAnchor:['Move','Auto Anchor',0,'Place anchor + charge glowstone'],
-  autoCart:  ['Move','Auto Cart',0,'Bow+rail+cart speed exploit'],
+  autoCart:  ['Move','Auto Cart',0,'Shoot bow → place rail+TNT cart'],
   esp:       ['Render','ESP',1,'Highlight players'],
   tracers:   ['Render','Tracers',1,'Lines to players'],
   fullBright:['Render','Full Bright',0,'Max brightness'],
@@ -473,47 +474,53 @@ function stopAutoAnchor(){
 }
 
 // ═══════════════════════════════════════════
-//  AUTO CART (barely charge bow → fast place rail+cart at feet)
+//  AUTO CART (shoot bow forward → fast place rail+TNT cart ahead)
 // ═══════════════════════════════════════════
 
-// Barely charge bow (quick tap) → arrow goes up slightly →
-// immediately place rail at feet → place cart on rail →
-// arrow lands on cart = speed boost
+// Cart PVP technique:
+// 1. Select bow → barely charge → shoot FORWARD at enemy
+// 2. While arrow flies → switch to rail → place where you're aiming
+// 3. Switch to TNT cart → place on rail
+// 4. Arrow hits TNT cart → explosion near enemy
+// You must be looking at a block ahead (where you want the rail)
 function startAutoCart(){
   function cartCombo(){
     if(!F.autoCart) return;
-    var spd=CFG.CART_SPEED||60; // ms between steps — lower=faster
+    var spd=CFG.CART_SPEED||60;
 
-    // Step 1: Select bow
+    // Step 1: Select bow and shoot forward (barely charge)
     simSlot(CFG.CART_BOW_SLOT);
     setTimeout(function(){
       if(!F.autoCart) return;
-      // Step 2: Barely charge — quick mousedown+up (minimal charge)
       fireMouseEvent('mousedown',0);
       if(isMobile) fireTouchEvent('touchstart');
       setTimeout(function(){
+        if(!F.autoCart) return;
+        // Release — arrow flies forward toward where you're aiming
         fireMouseEvent('mouseup',0);
         if(isMobile) fireTouchEvent('touchend');
 
-        // Step 3: FAST — select rail and place at feet
+        // Step 2: FAST switch to rail, place where you're looking
         setTimeout(function(){
           if(!F.autoCart) return;
           simSlot(CFG.CART_RAIL_SLOT);
           setTimeout(function(){
-            simRightClick(); // place rail
-            // Step 4: FAST — select cart and place on rail
+            if(!F.autoCart) return;
+            simRightClick(); // place rail on ground ahead
+            // Step 3: FAST switch to TNT cart, place on rail
             setTimeout(function(){
               if(!F.autoCart) return;
               simSlot(CFG.CART_CART_SLOT);
               setTimeout(function(){
-                simRightClick(); // place cart — arrow lands on it
-                // Repeat the whole combo
-                T.cart=setTimeout(cartCombo, 300+Math.random()*150);
+                if(!F.autoCart) return;
+                simRightClick(); // place TNT cart — arrow hits it
+                // Repeat combo after cooldown
+                T.cart=setTimeout(cartCombo, CFG.CART_COOLDOWN||400);
               },spd);
             },spd);
           },spd);
         },spd);
-      },CFG.CART_CHARGE||80); // bow charge time — barely pull back
+      },CFG.CART_CHARGE||100); // bow charge time — barely pull
     },spd);
   }
   cartCombo();
@@ -730,6 +737,7 @@ function renderCat(cat){
       ccfg.style.cssText='padding:4px 12px 8px;';
       ccfg.innerHTML='<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Speed</span><input type="range" min="20" max="200" value="'+CFG.CART_SPEED+'" style="flex:1;height:4px;accent-color:#00ffa3" id="bx-cart-spd"><span style="font-size:10px;color:#00ffa3" id="bx-cart-sval">'+CFG.CART_SPEED+'ms</span></div>'
         +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Charge</span><input type="range" min="30" max="300" value="'+CFG.CART_CHARGE+'" style="flex:1;height:4px;accent-color:#ffaa00" id="bx-cart-chg"><span style="font-size:10px;color:#ffaa00" id="bx-cart-cval">'+CFG.CART_CHARGE+'ms</span></div>'
+        +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Cooldown</span><input type="range" min="100" max="1000" value="'+(CFG.CART_COOLDOWN||400)+'" style="flex:1;height:4px;accent-color:#ff5577" id="bx-cart-cd"><span style="font-size:10px;color:#ff5577" id="bx-cart-cdval">'+(CFG.CART_COOLDOWN||400)+'ms</span></div>'
         +'<div style="display:flex;gap:6px;font-size:10px;color:rgba(255,255,255,0.5);flex-wrap:wrap">'
         +'<span>Bow</span><input type="number" min="1" max="9" value="'+CFG.CART_BOW_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-bow">'
         +'<span>Rail</span><input type="number" min="1" max="9" value="'+CFG.CART_RAIL_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-rail">'
@@ -743,6 +751,9 @@ function renderCat(cat){
         var cval=document.getElementById('bx-cart-cval');
         if(spd) spd.addEventListener('input',function(){CFG.CART_SPEED=parseInt(spd.value);if(sval)sval.textContent=spd.value+'ms';});
         if(chg) chg.addEventListener('input',function(){CFG.CART_CHARGE=parseInt(chg.value);if(cval)cval.textContent=chg.value+'ms';});
+        var cd=document.getElementById('bx-cart-cd');
+        var cdval=document.getElementById('bx-cart-cdval');
+        if(cd) cd.addEventListener('input',function(){CFG.CART_COOLDOWN=parseInt(cd.value);if(cdval)cdval.textContent=cd.value+'ms';});
         var b=document.getElementById('bx-cart-bow');
         var r=document.getElementById('bx-cart-rail');
         var c=document.getElementById('bx-cart-cart');
