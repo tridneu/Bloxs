@@ -182,10 +182,11 @@ function tryFindNoa(){
 
   // 3. Window descriptor scan for obfuscated props
   try{
-    var descs=Object.getOwnPropertyDescriptors(window);
+    var descs={};
+    try{descs=Object.getOwnPropertyDescriptors(window);}catch(e){return false;}
     var checked=0;
     for(var key in descs){
-      if(checked++>500) break;
+      if(checked++>300) break;
       if(key.startsWith('_')||key==='BABYLON'||key==='chrome'||key.length<3) continue;
       try{
         var val=window[key];
@@ -219,36 +220,19 @@ function tryFindNoa(){
       try{
         var req=null;
         wpArrays[wi].arr.push([[Date.now()],{},function(r){req=r;}]);
-        if(req){
+        if(req&&req.c){
           // Try the cache
-          var cache=req.c||{};
-          var cacheVals=Object.values(cache);
+          var cacheVals=[];
+          try{cacheVals=Object.values(req.c);}catch(e){}
           for(var ci=0;ci<cacheVals.length;ci++){
-            var exp=cacheVals[ci]&&cacheVals[ci].exports;
-            if(exp&&isNoa(exp)){noa=exp;injLvl=2;return true;}
-            if(exp&&exp.default&&isNoa(exp.default)){noa=exp.default;injLvl=2;return true;}
-            if(exp&&exp.noa&&isNoa(exp.noa)){noa=exp.noa;injLvl=2;return true;}
-          }
-          // Also search module factories for objects with entities
-          if(req.m){
-            var mods=typeof req.m==='object'?Object.keys(req.m):[];
-            for(var mk=0;mk<Math.min(mods.length,100);mk++){
-              try{
-                var mod={exports:{}};
-                req.m[mods[mk]](mod,mod.exports,req);
-                var ex=mod.exports;
-                if(isNoa(ex)){noa=ex;injLvl=2;return true;}
-                if(ex&&ex.default&&isNoa(ex.default)){noa=ex.default;injLvl=2;return true;}
-                // Search 1 level
-                if(ex&&typeof ex==='object'){
-                  for(var ek in ex){
-                    try{if(isNoa(ex[ek])){noa=ex[ek];injLvl=2;return true;}}catch(e){}
-                  }
-                }
-              }catch(e){}
-            }
+            try{
+              var exp=cacheVals[ci]&&cacheVals[ci].exports;
+              if(exp&&isNoa(exp)){noa=exp;injLvl=2;return true;}
+              if(exp&&exp.default&&isNoa(exp.default)){noa=exp.default;injLvl=2;return true;}
+            }catch(e){}
           }
         }
+        // Skip module factory re-execution — it crashes and creates stale objects
       }catch(e){}
     }
   }catch(e){}
@@ -869,7 +853,7 @@ function renderCat(cat){
   if(cat==='Util'){
     var btn=document.createElement('button');
     btn.className='bx-btn';
-    btn.textContent='🎲 Generate Alt Name';
+    btn.textContent='Generate Alt Name';
     var res=document.createElement('div');
     res.id='bx-alt';
     btn.onclick=function(){
@@ -922,22 +906,22 @@ function makeDrag(el,handle){
 function init(){
   console.log('[BX] v5.0 starting...');
 
-  // Find canvas
-  findCanvas();
+  // Find canvas (safe)
+  try{findCanvas();}catch(e){console.log('[BX] canvas err:',e);}
 
-  // Try BABYLON access
-  tryBABYLON();
+  // Try BABYLON access (safe)
+  try{tryBABYLON();}catch(e){console.log('[BX] BABYLON err:',e);}
   console.log('[BX] BABYLON: '+(bEngine?'found':'not found'));
 
-  // Try to find noa
-  tryFindNoa();
+  // Try to find noa (safe — this is the risky part)
+  try{tryFindNoa();}catch(e){console.log('[BX] NOA search err:',e);}
   console.log('[BX] NOA: '+(noa?'found':'not found'));
   console.log('[BX] Injection level: '+injLvl);
 
-  // If no noa, install background hook
-  if(!noa) hookProtos();
+  // Background hook (safe)
+  if(!noa) try{hookProtos();}catch(e){console.log('[BX] hook err:',e);}
 
-  // Build UI
+  // Build UI — MUST always run
   buildUI();
 
   // Retry injection periodically in case game loads late
@@ -955,11 +939,23 @@ function init(){
   },2000);
 }
 
-// Start
+// Start — wrapped so UI always shows even if init partially fails
+function safeInit(){
+  try{init();}catch(e){
+    console.error('[BX] init crashed:',e);
+    // Emergency UI
+    try{buildUI();}catch(e2){
+      var d=document.createElement('div');
+      d.style.cssText='position:fixed;top:60px;right:8px;padding:12px;background:rgba(20,0,0,0.9);color:#f88;font:12px monospace;z-index:999999;border-radius:8px;max-width:260px';
+      d.textContent='[BX] Error: '+e.message;
+      document.body.appendChild(d);
+    }
+  }
+}
 if(document.readyState==='complete'){
-  setTimeout(init,300);
+  setTimeout(safeInit,300);
 } else {
-  window.addEventListener('load',function(){setTimeout(init,300);});
+  window.addEventListener('load',function(){setTimeout(safeInit,300);});
 }
 
 })();
