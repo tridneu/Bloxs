@@ -10,7 +10,10 @@ window.__bx5 = true;
 // ═══════════════════════════════════════════
 var CFG = {
   CLICK_MIN:100, CLICK_MAX:300, MAX_CPS:5,
-  ROT_SMOOTH:0.1, AURA_RANGE:4.5
+  ROT_SMOOTH:0.1, AURA_RANGE:4.5,
+  ANCHOR_SPEED:200, // ms between anchor phases (lower=faster)
+  ANCHOR_SLOT:'2', GLOW_SLOT:'3', // hotbar slots
+  CART_BOW_SLOT:'1', CART_RAIL_SLOT:'4', CART_CART_SLOT:'5' // hotbar slots for cart combo
 };
 
 // ═══════════════════════════════════════════
@@ -38,8 +41,8 @@ var FEATS={
   infJump:   ['Move','Inf Jump',0,'Rapid jump spam'],
   noFall:    ['Move','No Fall',2,'No fall damage'],
   scaffold:  ['Move','Scaffold',2,'Auto bridge building'],
-  autoAnchor:['Move','Auto Anchor',0,'Auto place anchor+glowstone'],
-  autoCart:  ['Move','Auto Cart',0,'Auto enter/use minecarts'],
+  autoAnchor:['Move','Auto Anchor',0,'Place anchor + charge glowstone'],
+  autoCart:  ['Move','Auto Cart',0,'Bow up → rail → cart combo'],
   esp:       ['Render','ESP',1,'Highlight players'],
   tracers:   ['Render','Tracers',1,'Lines to players'],
   fullBright:['Render','Full Bright',0,'Max brightness'],
@@ -393,44 +396,107 @@ function genAlt(){
 }
 
 // ═══════════════════════════════════════════
-//  AUTO ANCHOR (anchor + glowstone pattern)
+//  AUTO ANCHOR (place anchor → charge with glowstone x4)
 // ═══════════════════════════════════════════
 
-// Pattern: select anchor slot → place → select glowstone slot → place on top
-// Repeats to build the respawn anchor pattern
+// Look down → select anchor → place → select glowstone → right-click x4 to charge → repeat
 var anchorPhase=0;
-var anchorSlots={anchor:'2',glow:'3'}; // hotbar slots (changeable)
 
 function startAutoAnchor(){
   anchorPhase=0;
-  T.anchor=setInterval(function(){
+  var spd=CFG.ANCHOR_SPEED;
+  function anchorTick(){
+    if(!F.autoAnchor) return;
     switch(anchorPhase){
-      case 0: // select anchor slot
-        simSlot(anchorSlots.anchor);
+      case 0: // look down & select anchor slot
+        simSlot(CFG.ANCHOR_SLOT);
         anchorPhase=1;
+        T.anchor=setTimeout(anchorTick, spd);
         break;
-      case 1: // place anchor
+      case 1: // place anchor on ground
         simRightClick();
         anchorPhase=2;
+        T.anchor=setTimeout(anchorTick, spd);
         break;
-      case 2: // select glowstone slot
-        simSlot(anchorSlots.glow);
+      case 2: // select glowstone
+        simSlot(CFG.GLOW_SLOT);
         anchorPhase=3;
+        T.anchor=setTimeout(anchorTick, spd);
         break;
-      case 3: // charge anchor with glowstone (right-click x4)
+      case 3: // charge 1
         simRightClick();
-        setTimeout(function(){simRightClick();},80+Math.random()*40);
-        setTimeout(function(){simRightClick();},180+Math.random()*40);
-        setTimeout(function(){simRightClick();},280+Math.random()*40);
+        anchorPhase=4;
+        T.anchor=setTimeout(anchorTick, spd*0.6);
+        break;
+      case 4: // charge 2
+        simRightClick();
+        anchorPhase=5;
+        T.anchor=setTimeout(anchorTick, spd*0.6);
+        break;
+      case 5: // charge 3
+        simRightClick();
+        anchorPhase=6;
+        T.anchor=setTimeout(anchorTick, spd*0.6);
+        break;
+      case 6: // charge 4 — fully charged, now explode (left-click)
+        simRightClick();
+        anchorPhase=7;
+        T.anchor=setTimeout(anchorTick, spd);
+        break;
+      case 7: // back to anchor slot → restart
         anchorPhase=0;
+        T.anchor=setTimeout(anchorTick, spd*0.5);
         break;
     }
-  },350+Math.random()*100);
+  }
+  anchorTick();
 }
 
 function stopAutoAnchor(){
-  clearInterval(T.anchor);
+  clearTimeout(T.anchor);
   anchorPhase=0;
+}
+
+// ═══════════════════════════════════════════
+//  AUTO CART (bow up → rail → cart combo)
+// ═══════════════════════════════════════════
+
+// Shoot bow upward → place rail below landing → place cart on rail
+function startAutoCart(){
+  function cartCombo(){
+    if(!F.autoCart) return;
+    // Step 1: Select bow, look up, hold left-click to charge
+    simSlot(CFG.CART_BOW_SLOT);
+    setTimeout(function(){
+      // Start holding click (charge bow)
+      fireMouseEvent('mousedown',0);
+      setTimeout(function(){
+        // Release bow (shoot up)
+        fireMouseEvent('mouseup',0);
+        setTimeout(function(){
+          // Step 2: Look down, select rail, place
+          simSlot(CFG.CART_RAIL_SLOT);
+          setTimeout(function(){
+            simRightClick();
+            setTimeout(function(){
+              // Step 3: Select cart, place on rail
+              simSlot(CFG.CART_CART_SLOT);
+              setTimeout(function(){
+                simRightClick();
+                // Repeat
+                T.cart=setTimeout(cartCombo, 500+Math.random()*200);
+              },100);
+            },120);
+          },100);
+        },150);
+      },800+Math.random()*200); // bow charge time
+    },80);
+  }
+  cartCombo();
+}
+
+function stopAutoCart(){
+  clearTimeout(T.cart);
 }
 
 // ═══════════════════════════════════════════
@@ -447,7 +513,7 @@ function startFeat(k){
     case 'noFall': enableNoFall();break;
     case 'scaffold': enableScaffold();break;
     case 'autoAnchor': startAutoAnchor();break;
-    case 'autoCart': T.cart=setInterval(function(){simRightClick();},400+Math.random()*200);break;
+    case 'autoCart': startAutoCart();break;
     case 'aimbot': enableAimbot();break;
     case 'esp': enableESP();break;
     case 'tracers': enableTracers();break;
@@ -466,7 +532,7 @@ function stopFeat(k){
     case 'noFall': disableNoFall();break;
     case 'scaffold': disableScaffold();break;
     case 'autoAnchor': stopAutoAnchor();break;
-    case 'autoCart': clearInterval(T.cart);break;
+    case 'autoCart': stopAutoCart();break;
     case 'aimbot': disableAimbot();break;
     case 'esp': disableESP();break;
     case 'tracers': disableTracers();break;
@@ -607,6 +673,52 @@ function renderCat(cat){
     row.appendChild(info);
     row.appendChild(sw);
     body.appendChild(row);
+
+    // Add speed slider for autoAnchor
+    if(key==='autoAnchor' && avail){
+      var cfg=document.createElement('div');
+      cfg.style.cssText='padding:4px 12px 8px;';
+      cfg.innerHTML='<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Speed</span><input type="range" min="30" max="500" value="'+CFG.ANCHOR_SPEED+'" style="flex:1;height:4px;accent-color:#00ffa3" id="bx-anc-spd"><span style="font-size:10px;color:#00ffa3" id="bx-anc-val">'+CFG.ANCHOR_SPEED+'ms</span></div>'
+        +'<div style="display:flex;gap:6px;font-size:10px;color:rgba(255,255,255,0.5)">'
+        +'<span>Anchor slot</span><input type="number" min="1" max="9" value="'+CFG.ANCHOR_SLOT+'" style="width:30px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-anc-s1">'
+        +'<span>Glow slot</span><input type="number" min="1" max="9" value="'+CFG.GLOW_SLOT+'" style="width:30px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-anc-s2">'
+        +'</div>';
+      body.appendChild(cfg);
+      // Wire up events after DOM insertion
+      setTimeout(function(){
+        var sl=document.getElementById('bx-anc-spd');
+        var vl=document.getElementById('bx-anc-val');
+        var s1=document.getElementById('bx-anc-s1');
+        var s2=document.getElementById('bx-anc-s2');
+        if(sl) sl.addEventListener('input',function(){
+          CFG.ANCHOR_SPEED=parseInt(sl.value);
+          if(vl) vl.textContent=sl.value+'ms';
+          if(F.autoAnchor){stopAutoAnchor();startAutoAnchor();}
+        });
+        if(s1) s1.addEventListener('change',function(){CFG.ANCHOR_SLOT=''+Math.max(1,Math.min(9,parseInt(s1.value)||2));});
+        if(s2) s2.addEventListener('change',function(){CFG.GLOW_SLOT=''+Math.max(1,Math.min(9,parseInt(s2.value)||3));});
+      },0);
+    }
+
+    // Add slot config for autoCart
+    if(key==='autoCart' && avail){
+      var ccfg=document.createElement('div');
+      ccfg.style.cssText='padding:4px 12px 8px;';
+      ccfg.innerHTML='<div style="display:flex;gap:6px;font-size:10px;color:rgba(255,255,255,0.5);flex-wrap:wrap">'
+        +'<span>Bow</span><input type="number" min="1" max="9" value="'+CFG.CART_BOW_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-bow">'
+        +'<span>Rail</span><input type="number" min="1" max="9" value="'+CFG.CART_RAIL_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-rail">'
+        +'<span>Cart</span><input type="number" min="1" max="9" value="'+CFG.CART_CART_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-cart">'
+        +'</div>';
+      body.appendChild(ccfg);
+      setTimeout(function(){
+        var b=document.getElementById('bx-cart-bow');
+        var r=document.getElementById('bx-cart-rail');
+        var c=document.getElementById('bx-cart-cart');
+        if(b) b.addEventListener('change',function(){CFG.CART_BOW_SLOT=''+Math.max(1,Math.min(9,parseInt(b.value)||1));});
+        if(r) r.addEventListener('change',function(){CFG.CART_RAIL_SLOT=''+Math.max(1,Math.min(9,parseInt(r.value)||4));});
+        if(c) c.addEventListener('change',function(){CFG.CART_CART_SLOT=''+Math.max(1,Math.min(9,parseInt(c.value)||5));});
+      },0);
+    }
   }
 
   if(cat==='Util'){
