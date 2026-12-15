@@ -13,7 +13,9 @@ var CFG = {
   ROT_SMOOTH:0.1, AURA_RANGE:4.5,
   ANCHOR_SPEED:200, // ms between anchor phases (lower=faster)
   ANCHOR_SLOT:'2', GLOW_SLOT:'3', // hotbar slots
-  CART_BOW_SLOT:'1', CART_RAIL_SLOT:'4', CART_CART_SLOT:'5' // hotbar slots for cart combo
+  CART_BOW_SLOT:'1', CART_RAIL_SLOT:'4', CART_CART_SLOT:'5', // hotbar slots
+  CART_SPEED:60, // ms between cart steps (lower=faster)
+  CART_CHARGE:80 // ms bow charge (barely pull back)
 };
 
 // ═══════════════════════════════════════════
@@ -42,7 +44,7 @@ var FEATS={
   noFall:    ['Move','No Fall',2,'No fall damage'],
   scaffold:  ['Move','Scaffold',2,'Auto bridge building'],
   autoAnchor:['Move','Auto Anchor',0,'Place anchor + charge glowstone'],
-  autoCart:  ['Move','Auto Cart',0,'Bow up → rail → cart combo'],
+  autoCart:  ['Move','Auto Cart',0,'Bow+rail+cart speed exploit'],
   esp:       ['Render','ESP',1,'Highlight players'],
   tracers:   ['Render','Tracers',1,'Lines to players'],
   fullBright:['Render','Full Bright',0,'Max brightness'],
@@ -471,39 +473,48 @@ function stopAutoAnchor(){
 }
 
 // ═══════════════════════════════════════════
-//  AUTO CART (bow up → rail → cart combo)
+//  AUTO CART (barely charge bow → fast place rail+cart at feet)
 // ═══════════════════════════════════════════
 
-// Shoot bow upward → place rail below landing → place cart on rail
+// Barely charge bow (quick tap) → arrow goes up slightly →
+// immediately place rail at feet → place cart on rail →
+// arrow lands on cart = speed boost
 function startAutoCart(){
   function cartCombo(){
     if(!F.autoCart) return;
-    // Step 1: Select bow, look up, hold left-click to charge
+    var spd=CFG.CART_SPEED||60; // ms between steps — lower=faster
+
+    // Step 1: Select bow
     simSlot(CFG.CART_BOW_SLOT);
     setTimeout(function(){
-      // Start holding click (charge bow)
+      if(!F.autoCart) return;
+      // Step 2: Barely charge — quick mousedown+up (minimal charge)
       fireMouseEvent('mousedown',0);
+      if(isMobile) fireTouchEvent('touchstart');
       setTimeout(function(){
-        // Release bow (shoot up)
         fireMouseEvent('mouseup',0);
+        if(isMobile) fireTouchEvent('touchend');
+
+        // Step 3: FAST — select rail and place at feet
         setTimeout(function(){
-          // Step 2: Look down, select rail, place
+          if(!F.autoCart) return;
           simSlot(CFG.CART_RAIL_SLOT);
           setTimeout(function(){
-            simRightClick();
+            simRightClick(); // place rail
+            // Step 4: FAST — select cart and place on rail
             setTimeout(function(){
-              // Step 3: Select cart, place on rail
+              if(!F.autoCart) return;
               simSlot(CFG.CART_CART_SLOT);
               setTimeout(function(){
-                simRightClick();
-                // Repeat
-                T.cart=setTimeout(cartCombo, 500+Math.random()*200);
-              },100);
-            },120);
-          },100);
-        },150);
-      },800+Math.random()*200); // bow charge time
-    },80);
+                simRightClick(); // place cart — arrow lands on it
+                // Repeat the whole combo
+                T.cart=setTimeout(cartCombo, 300+Math.random()*150);
+              },spd);
+            },spd);
+          },spd);
+        },spd);
+      },CFG.CART_CHARGE||80); // bow charge time — barely pull back
+    },spd);
   }
   cartCombo();
 }
@@ -717,13 +728,21 @@ function renderCat(cat){
     if(key==='autoCart' && avail){
       var ccfg=document.createElement('div');
       ccfg.style.cssText='padding:4px 12px 8px;';
-      ccfg.innerHTML='<div style="display:flex;gap:6px;font-size:10px;color:rgba(255,255,255,0.5);flex-wrap:wrap">'
+      ccfg.innerHTML='<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Speed</span><input type="range" min="20" max="200" value="'+CFG.CART_SPEED+'" style="flex:1;height:4px;accent-color:#00ffa3" id="bx-cart-spd"><span style="font-size:10px;color:#00ffa3" id="bx-cart-sval">'+CFG.CART_SPEED+'ms</span></div>'
+        +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><span style="font-size:10px;color:rgba(255,255,255,0.5)">Charge</span><input type="range" min="30" max="300" value="'+CFG.CART_CHARGE+'" style="flex:1;height:4px;accent-color:#ffaa00" id="bx-cart-chg"><span style="font-size:10px;color:#ffaa00" id="bx-cart-cval">'+CFG.CART_CHARGE+'ms</span></div>'
+        +'<div style="display:flex;gap:6px;font-size:10px;color:rgba(255,255,255,0.5);flex-wrap:wrap">'
         +'<span>Bow</span><input type="number" min="1" max="9" value="'+CFG.CART_BOW_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-bow">'
         +'<span>Rail</span><input type="number" min="1" max="9" value="'+CFG.CART_RAIL_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-rail">'
         +'<span>Cart</span><input type="number" min="1" max="9" value="'+CFG.CART_CART_SLOT+'" style="width:28px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:#fff;text-align:center;font-size:10px" id="bx-cart-cart">'
         +'</div>';
       body.appendChild(ccfg);
       setTimeout(function(){
+        var spd=document.getElementById('bx-cart-spd');
+        var sval=document.getElementById('bx-cart-sval');
+        var chg=document.getElementById('bx-cart-chg');
+        var cval=document.getElementById('bx-cart-cval');
+        if(spd) spd.addEventListener('input',function(){CFG.CART_SPEED=parseInt(spd.value);if(sval)sval.textContent=spd.value+'ms';});
+        if(chg) chg.addEventListener('input',function(){CFG.CART_CHARGE=parseInt(chg.value);if(cval)cval.textContent=chg.value+'ms';});
         var b=document.getElementById('bx-cart-bow');
         var r=document.getElementById('bx-cart-rail');
         var c=document.getElementById('bx-cart-cart');
