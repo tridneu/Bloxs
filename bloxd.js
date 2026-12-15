@@ -1,12 +1,13 @@
-// BX Client v4.2 — Bloxd.io
-// Debug injection, anti-ban, auto anchor/cart/mace, alt gen
+// BX Client v4.3 - Bloxd.io
+// Broadened noa detection, rAF hook, deeper module scan
 (function(){
 'use strict';
-if(window.__bx42) return;
-window.__bx42 = true;
+if(window.__bx43) return;
+window.__bx43 = true;
 
 var _origCall = Function.prototype.call;
 var _origToString = Function.prototype.toString;
+var _origRAF = window.requestAnimationFrame;
 
 function makeNative(fn, original) {
   return new Proxy(fn, {
@@ -18,22 +19,22 @@ function makeNative(fn, original) {
   });
 }
 
-// ═══ CORE ═══
+// CORE
 var G = { noa:null, injected:false, method:'', pid:1, wpRequire:null, attackCount:0, attackResetTime:0 };
 function dist(a,b){ if(!a||!b)return Infinity; var dx=a[0]-b[0],dy=a[1]-b[1],dz=a[2]-b[2]; return Math.sqrt(dx*dx+dy*dy+dz*dz); }
 function rand(mn,mx){ return mn+Math.random()*(mx-mn); }
 
-// ═══ DEBUG LOG (visible in panel) ═══
+// DEBUG LOG
 var dbgLog = [];
 function dbg(msg) {
   console.log('[BX] '+msg);
   dbgLog.push(msg);
-  if(dbgLog.length>15) dbgLog.shift();
+  if(dbgLog.length>20) dbgLog.shift();
   var el=document.getElementById('bx-dbg');
   if(el) el.textContent=dbgLog.join('\n');
 }
 
-// ═══ MODULES ═══
+// MODULES
 var M = {
   killAura:  {on:false,label:'Kill Aura',  cat:'Combat',desc:'Auto-hit nearby'},
   aimbot:    {on:false,label:'Aimbot',      cat:'Combat',desc:'Snap to nearest'},
@@ -57,7 +58,7 @@ var M = {
 var S = {kaRange:4.5,kaCPS:8,aimSmooth:0.12,speedMult:1.3,aclickCPS:10,espColor:'#00ff88',
   abDelayMin:100,abDelayMax:300,abRotSmooth:0.1,abMaxAPS:5};
 
-// ═══ ALT GEN ═══
+// ALT GEN
 var altWords=['Shadow','Dark','Ice','Fire','Storm','Nova','Blaze','Frost','Ghost','Void',
   'Neon','Flux','Bolt','Drift','Edge','Hex','Jinx','Lynx','Onyx','Pixel','Raze','Sage','Vex','Zap'];
 function genAltName(){ return altWords[Math.floor(Math.random()*altWords.length)]+altWords[Math.floor(Math.random()*altWords.length)]+Math.floor(Math.random()*999); }
@@ -77,71 +78,122 @@ function applyAlt(){
   dbg('Alt: '+name);
 }
 
-// ═══ GAME API ═══
+// --- NOA DETECTION (broadened) ---
+// noa has: entities (object with getState/hasComponent), camera, rendering, world, inputs, playerEntity (number)
+// In obfuscated builds, .entities might be renamed. Look for the SHAPE of noa.
+function isNoa(obj){
+  if(!obj||typeof obj!=='object') return false;
+  // Classic check
+  if(obj.entities && typeof obj.entities==='object') return true;
+  // Shape check: has camera + rendering + world (or any 2 of these + playerEntity)
+  var score=0;
+  if(obj.camera) score++;
+  if(obj.rendering) score++;
+  if(obj.world) score++;
+  if(obj.inputs) score++;
+  if(typeof obj.playerEntity==='number') score++;
+  if(obj.container) score++;
+  if(score>=3) return true;
+  // Check for noa-ecs pattern: object with ._getByType or .__getByType or .getState function AND .ids set/array
+  var keys=Object.keys(obj);
+  for(var i=0;i<keys.length;i++){
+    var v;
+    try{v=obj[keys[i]];}catch(e){continue;}
+    if(v&&typeof v==='object'){
+      // sub-object that looks like entities manager (has getState or getData or components)
+      if(typeof v.getState==='function'||typeof v.getData==='function'||
+         (v.components&&typeof v.components==='object')){
+        score+=2;
+        if(score>=3) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findEntities(noa){
+  // Find the entities manager on a noa-like object
+  if(noa.entities && typeof noa.entities==='object') return noa.entities;
+  var keys=Object.keys(noa);
+  for(var i=0;i<keys.length;i++){
+    try{
+      var v=noa[keys[i]];
+      if(v&&typeof v==='object'&&(typeof v.getState==='function'||typeof v.getData==='function'||
+         (v.components&&typeof v.components==='object'))){
+        return v;
+      }
+    }catch(e){}
+  }
+  return null;
+}
+
+// GAME API
 var game = {
-  _posIdx:null, _moveIdx:null, _heldIdx:null,
+  _posIdx:null, _moveIdx:null, _heldIdx:null, _entMgr:null,
   discoverIndices: function(){
-    if(!G.noa||!G.noa.entities) return;
-    var vals=Object.values(G.noa.entities), pid=G.pid;
-    for(var i=20;i<50;i++){
+    var ent = game._entMgr || (G.noa&&G.noa.entities);
+    if(!ent) return;
+    // Try indexed approach (noa-ecs stores component getters as numbered entries)
+    var vals;
+    try{ vals=Object.values(ent); }catch(e){ return; }
+    var pid=G.pid;
+    for(var i=0;i<vals.length;i++){
       if(typeof vals[i]!=='function') continue;
       try{ var r=vals[i](pid); if(r&&r.position&&r.position.length===3){game._posIdx=i;break;} }catch(e){}
     }
-    for(var i=20;i<50;i++){
+    for(var i=0;i<vals.length;i++){
       if(typeof vals[i]!=='function'||i===game._posIdx) continue;
       try{ var r=vals[i](pid); if(r&&(r.running!==undefined||r.maxSpeed!==undefined)){game._moveIdx=i;break;} }catch(e){}
     }
-    for(var i=20;i<50;i++){
+    for(var i=0;i<vals.length;i++){
       if(typeof vals[i]!=='function'||i===game._posIdx||i===game._moveIdx) continue;
       try{ var r=vals[i](pid); if(r&&(r.attributes!==undefined||r.id!==undefined)){game._heldIdx=i;break;} }catch(e){}
     }
-    if(!game._posIdx) game._posIdx=28;
-    if(!game._moveIdx) game._moveIdx=36;
-    if(!game._heldIdx) game._heldIdx=39;
     dbg('idx: pos='+game._posIdx+' mv='+game._moveIdx+' held='+game._heldIdx);
   },
   getPos:function(id){
-    if(!G.noa) return null;
-    try{ var v=Object.values(G.noa.entities),r=v[game._posIdx||28](id); if(r&&r.position) return r.position; }catch(e){}
-    try{ var s=G.noa.entities.getState(id,'position'); if(s&&s.position) return s.position; }catch(e){}
+    var ent=game._entMgr||(G.noa&&G.noa.entities); if(!ent) return null;
+    if(game._posIdx!==null){try{var v=Object.values(ent),r=v[game._posIdx](id);if(r&&r.position)return r.position;}catch(e){}}
+    try{var s=ent.getState?ent.getState(id,'position'):null;if(s&&s.position)return s.position;}catch(e){}
+    try{var s2=ent.getData?ent.getData(id,'position'):null;if(s2&&s2.position)return s2.position;}catch(e){}
     return null;
   },
   getMove:function(id){
-    if(!G.noa) return null;
-    try{ return Object.values(G.noa.entities)[game._moveIdx||36](id); }catch(e){}
-    try{ return G.noa.entities.getState(id,'movement'); }catch(e){}
+    var ent=game._entMgr||(G.noa&&G.noa.entities); if(!ent) return null;
+    if(game._moveIdx!==null){try{return Object.values(ent)[game._moveIdx](id);}catch(e){}}
+    try{return ent.getState?ent.getState(id,'movement'):null;}catch(e){}
     return null;
   },
   getHeldItem:function(id){
-    if(!G.noa) return null;
-    try{ return Object.values(G.noa.entities)[game._heldIdx||39](id); }catch(e){}
+    var ent=game._entMgr||(G.noa&&G.noa.entities); if(!ent) return null;
+    if(game._heldIdx!==null){try{return Object.values(ent)[game._heldIdx](id);}catch(e){}}
     return null;
   },
   getPhysics:function(id){
-    if(!G.noa) return null;
-    try{ return G.noa.entities.getState(id,'physics'); }catch(e){}
+    var ent=game._entMgr||(G.noa&&G.noa.entities); if(!ent) return null;
+    try{return ent.getState?ent.getState(id,'physics'):null;}catch(e){}
     return null;
   },
   getItemName:function(id){
-    var item=game.getHeldItem(id); if(!item) return '';
-    try{ if(item.attributes&&item.attributes.customDisplayName) return item.attributes.customDisplayName; }catch(e){}
-    try{ return item.displayName||item.name||String(item.id||''); }catch(e){} return '';
+    var item=game.getHeldItem(id);if(!item)return '';
+    try{if(item.attributes&&item.attributes.customDisplayName)return item.attributes.customDisplayName;}catch(e){}
+    try{return item.displayName||item.name||String(item.id||'');}catch(e){}return '';
   },
   getPlayers:function(){
     if(!G.noa) return [];
-    var me=G.pid, myPos=game.getPos(me); if(!myPos) return [];
+    var me=G.pid,myPos=game.getPos(me);if(!myPos)return [];
     var out=[];
     for(var id=0;id<100;id++){
-      if(id===me) continue;
-      try{ var pos=game.getPos(id); if(!pos) continue; var d=dist(myPos,pos);
-        if(d>0.1&&d<80) out.push({id:id,pos:pos,dist:d}); }catch(e){}
+      if(id===me)continue;
+      try{var pos=game.getPos(id);if(!pos)continue;var d=dist(myPos,pos);
+        if(d>0.1&&d<80)out.push({id:id,pos:pos,dist:d});}catch(e){}
     }
-    out.sort(function(a,b){return a.dist-b.dist}); return out;
+    out.sort(function(a,b){return a.dist-b.dist});return out;
   },
   click:function(btn){
     var c=document.querySelector('#noa-container')||document.querySelector('#noa-canvas')||document.querySelector('canvas');
-    if(!c) return;
-    var r=c.getBoundingClientRect(), cx=r.left+r.width/2+rand(-2,2), cy=r.top+r.height/2+rand(-2,2);
+    if(!c)return;
+    var r=c.getBoundingClientRect(),cx=r.left+r.width/2+rand(-2,2),cy=r.top+r.height/2+rand(-2,2);
     var base={bubbles:true,cancelable:true,clientX:cx,clientY:cy,button:btn,buttons:btn===0?1:2};
     c.dispatchEvent(new PointerEvent('pointerdown',base));
     c.dispatchEvent(new MouseEvent('mousedown',base));
@@ -152,206 +204,285 @@ var game = {
     },delay);
   },
   lookAt:function(tpos,mypos){
-    if(!G.noa||!G.noa.camera) return;
+    if(!G.noa||!G.noa.camera)return;
     var dx=tpos[0]-mypos[0],dy=(tpos[1]+1.6)-(mypos[1]+1.6),dz=tpos[2]-mypos[2];
     var dh=Math.sqrt(dx*dx+dz*dz),yaw=Math.atan2(dx,dz),pitch=-Math.atan2(dy,dh);
     var cam=G.noa.camera,cy2=cam.heading||0,cp=cam.pitch||0;
-    var dY=yaw-cy2; while(dY>Math.PI)dY-=2*Math.PI; while(dY<-Math.PI)dY+=2*Math.PI;
+    var dY=yaw-cy2;while(dY>Math.PI)dY-=2*Math.PI;while(dY<-Math.PI)dY+=2*Math.PI;
     var smooth=M.antiBan.on?S.abRotSmooth:S.aimSmooth;
-    cam.heading=cy2+dY*smooth; cam.pitch=cp+(pitch-cp)*smooth;
+    cam.heading=cy2+dY*smooth;cam.pitch=cp+(pitch-cp)*smooth;
   }
 };
 
-// ═══ INJECTION — 5 methods + debug ═══
+// --- INJECTION ---
+
 function setNoa(noa, method){
   if(G.injected) return false;
-  if(!noa||!noa.entities) return false;
   G.noa=noa; G.injected=true; G.method=method;
   G.pid=noa.playerEntity!==undefined?noa.playerEntity:1;
   window.noa=noa;
+  // Find entities manager
+  game._entMgr=findEntities(noa);
   dbg('HOOKED: '+method+' pid='+G.pid);
+  if(game._entMgr) dbg('entities: found');
+  else dbg('entities: NOT found');
   game.discoverIndices(); updateStatus(); startLoop();
   return true;
 }
 
-// 1. webpackChunkbloxd
-function hookChunk(){
-  try{
-    var arr=window.webpackChunkbloxd||self.webpackChunkbloxd;
-    if(!arr){dbg('1.chunk: not found');return false;}
-    var isNative=false;
-    try{isNative=arr.push===Array.prototype.push;}catch(e){}
-    dbg('1.chunk: len='+arr.length+' native='+isNative);
-    if(isNative){dbg('1.chunk: push is native Array.push — skip');return false;}
-    var wp=null;
-    arr.push([[Date.now()],{},function(r){wp=r;}]);
-    if(!wp){dbg('1.chunk: no require');return false;}
-    var cc=0,mc=0;
-    try{cc=Object.keys(wp.c||{}).length;}catch(e){}
-    try{mc=Object.keys(wp.m||{}).length;}catch(e){}
-    dbg('1.chunk: GOT req c='+cc+' m='+mc);
-    G.wpRequire=wp;
-    return findNoa(wp,'chunk');
-  }catch(e){dbg('1.chunk err:'+e.message);return false;}
-}
-
-// 2. descriptor scan
-function hookDescriptor(){
-  try{
-    var desc=Object.getOwnPropertyDescriptors(window);
-    var keys=Object.keys(desc), candidates=[];
-    for(var i=0;i<keys.length;i++){
-      try{
-        var d=desc[keys[i]]; if(!d||!d.set) continue;
-        var str=d.set.toString();
-        if(str.indexOf('++')!==-1||str.indexOf('+ +')!==-1||
-           str.indexOf('push')!==-1||str.indexOf('webpack')!==-1||
-           str.indexOf('Chunk')!==-1||str.indexOf('chunk')!==-1){
-          candidates.push(keys[i]);
-        }
-      }catch(e){}
-    }
-    if(!candidates.length){dbg('2.desc: 0 matches in '+keys.length+' props');return false;}
-    dbg('2.desc: ['+candidates.join(',')+']');
-    for(var ci=0;ci<candidates.length;ci++){
-      try{
-        var wpKey=candidates[ci];
-        var a2=window[wpKey]; window[wpKey]=a2; a2=window[wpKey];
-        var wp=null;
-        a2.push([[Date.now()+ci],{},function(r){wp=r;}]);
-        if(wp){dbg('2.desc: GOT req from '+wpKey);G.wpRequire=wp;if(findNoa(wp,'desc'))return true;}
-      }catch(e2){}
-    }
-    dbg('2.desc: none yielded noa'); return false;
-  }catch(e){dbg('2.desc err:'+e.message);return false;}
-}
-
-// 3. array scan — find any window array with custom push
-function hookArrayScan(){
-  try{
-    var keys=Object.keys(window);
-    for(var i=0;i<keys.length;i++){
-      try{
-        var v=window[keys[i]];
-        if(!Array.isArray(v)||v.push===Array.prototype.push) continue;
-        dbg('3.arr: custom push on '+keys[i]);
-        var wp=null;
-        v.push([[Date.now()],{},function(r){wp=r;}]);
-        if(wp){dbg('3.arr: GOT req');G.wpRequire=wp;if(findNoa(wp,'arr'))return true;}
-      }catch(e){}
-    }
-    dbg('3.arr: none'); return false;
-  }catch(e){dbg('3.arr err:'+e.message);return false;}
-}
-
-function findNoa(wp,label){
-  var cacheKeys=[];
-  try{if(wp.c) cacheKeys=Object.keys(wp.c);}catch(e){}
-  dbg(label+': '+cacheKeys.length+' cached');
-  for(var i=0;i<cacheKeys.length;i++){
+// Broader noa search in module exports — 3 levels deep
+function checkForNoa(obj, label, depth){
+  if(!obj||typeof obj!=='object'||depth>3) return false;
+  if(isNoa(obj)) return setNoa(obj, label);
+  if(depth>=3) return false;
+  var keys;
+  try{keys=Object.keys(obj);}catch(e){return false;}
+  for(var i=0;i<Math.min(keys.length,50);i++){
     try{
-      var mod=wp.c[cacheKeys[i]], exp=mod&&mod.exports; if(!exp) continue;
-      if(exp.entities){if(setNoa(exp,label+'.d'))return true;}
-      if(exp.default&&exp.default.entities){if(setNoa(exp.default,label+'.df'))return true;}
-      if(typeof exp==='object'){
-        var sk=Object.keys(exp);
-        for(var j=0;j<sk.length;j++){
-          try{var sub=exp[sk[j]];if(sub&&typeof sub==='object'&&sub.entities){if(setNoa(sub,label+'.s'))return true;}}catch(e2){}
+      var sub=obj[keys[i]];
+      if(sub&&typeof sub==='object'&&sub!==obj&&sub!==window&&sub!==document){
+        if(isNoa(sub)) return setNoa(sub, label+'.'+keys[i]);
+        if(depth<2){
+          // One more level
+          var sk2;try{sk2=Object.keys(sub);}catch(e2){continue;}
+          for(var j=0;j<Math.min(sk2.length,30);j++){
+            try{var s2=sub[sk2[j]];if(s2&&typeof s2==='object'&&isNoa(s2))return setNoa(s2,label+'.'+keys[i]+'.'+sk2[j]);}catch(e3){}
+          }
         }
       }
     }catch(e){}
   }
-  if(wp.m){
-    var mk=Object.keys(wp.m),tried=0;
-    for(var i=0;i<mk.length;i++){
-      if(wp.c&&wp.c[mk[i]])continue;
+  return false;
+}
+
+// Method 1: webpackChunkbloxd (probably renamed)
+function hookChunk(){
+  try{
+    var arr=window.webpackChunkbloxd;
+    if(!arr){dbg('1.chunk: not found');return false;}
+    var wp=null;
+    arr.push([[Date.now()],{},function(r){wp=r;}]);
+    if(!wp){dbg('1.chunk: no req');return false;}
+    G.wpRequire=wp;
+    return findNoaInWP(wp,'chunk');
+  }catch(e){dbg('1.chunk err:'+e.message);return false;}
+}
+
+// Method 2: descriptor scan
+function hookDescriptor(){
+  try{
+    var desc=Object.getOwnPropertyDescriptors(window);
+    var keys=Object.keys(desc),candidates=[];
+    for(var i=0;i<keys.length;i++){
       try{
-        var m2=wp(mk[i]);tried++;if(!m2)continue;
-        if(m2.entities){if(setNoa(m2,label+'.r'))return true;}
-        if(m2.default&&m2.default.entities){if(setNoa(m2.default,label+'.rd'))return true;}
-        if(typeof m2==='object'){
-          var sk2=Object.keys(m2);
-          for(var j=0;j<sk2.length;j++){
-            try{var s2=m2[sk2[j]];if(s2&&typeof s2==='object'&&s2.entities){if(setNoa(s2,label+'.rs'))return true;}}catch(e3){}
-          }
+        var d=desc[keys[i]];if(!d||!d.set)continue;
+        var str=d.set.toString();
+        if(str.indexOf('++')!==-1||str.indexOf('push')!==-1||
+           str.indexOf('webpack')!==-1||str.indexOf('Chunk')!==-1||str.indexOf('chunk')!==-1)
+          candidates.push(keys[i]);
+      }catch(e){}
+    }
+    if(!candidates.length){dbg('2.desc: 0 matches');return false;}
+    dbg('2.desc: ['+candidates.join(',')+']');
+    for(var ci=0;ci<candidates.length;ci++){
+      try{
+        var a2=window[candidates[ci]];if(!a2||!Array.isArray(a2))continue;
+        var wp=null;
+        a2.push([[Date.now()+ci],{},function(r){wp=r;}]);
+        if(wp){dbg('2.desc: req from '+candidates[ci]);G.wpRequire=wp;if(findNoaInWP(wp,'desc'))return true;}
+      }catch(e2){}
+    }
+    dbg('2.desc: none yielded noa');return false;
+  }catch(e){dbg('2.desc err:'+e.message);return false;}
+}
+
+// Method 3: array scan for custom push
+function hookArrayScan(){
+  try{
+    var keys=Object.keys(window), found=[];
+    for(var i=0;i<keys.length;i++){
+      try{
+        var v=window[keys[i]];
+        if(!Array.isArray(v)||v.push===Array.prototype.push)continue;
+        found.push(keys[i]);
+      }catch(e){}
+    }
+    if(!found.length){dbg('3.arr: none');return false;}
+    dbg('3.arr: ['+found.join(',')+']');
+    for(var fi=0;fi<found.length;fi++){
+      try{
+        var arr=window[found[fi]],wp=null;
+        arr.push([[Date.now()+fi],{},function(r){wp=r;}]);
+        if(wp){
+          dbg('3.arr: req from '+found[fi]);
+          G.wpRequire=wp;
+          if(findNoaInWP(wp,'arr.'+found[fi])) return true;
         }
       }catch(e){}
     }
-    dbg(label+': req '+tried+' uncached — no noa');
+    dbg('3.arr: none yielded noa');return false;
+  }catch(e){dbg('3.arr err:'+e.message);return false;}
+}
+
+function findNoaInWP(wp,label){
+  var cc=0,mc=0;
+  try{cc=Object.keys(wp.c||{}).length;}catch(e){}
+  try{mc=Object.keys(wp.m||{}).length;}catch(e){}
+  dbg(label+': c='+cc+' m='+mc);
+
+  // Search cached modules (3 levels deep)
+  if(wp.c){
+    var ck=Object.keys(wp.c);
+    for(var i=0;i<ck.length;i++){
+      try{
+        var mod=wp.c[ck[i]],exp=mod&&mod.exports;
+        if(!exp)continue;
+        if(checkForNoa(exp,label+'.c',0)) return true;
+      }catch(e){}
+    }
+  }
+
+  // Require uncached modules and search them (3 levels deep)
+  if(wp.m){
+    var mk=Object.keys(wp.m),tried=0,noaLike=0;
+    for(var i=0;i<mk.length;i++){
+      if(wp.c&&wp.c[mk[i]])continue;
+      try{
+        var m2=wp(mk[i]);tried++;
+        if(!m2||typeof m2!=='object')continue;
+        if(checkForNoa(m2,label+'.r',0)) return true;
+      }catch(e){}
+    }
+    dbg(label+': req '+tried+' uncached');
   }
   return false;
 }
 
-// 4. Function.prototype.call hook
+// Method 4: requestAnimationFrame hook to catch noa tick
+function hookRAF(){
+  try{
+    var checked=0;
+    var hookedRAF=function(cb){
+      if(!G.injected && typeof cb==='function' && checked<500){
+        checked++;
+        var wrappedCb = function(ts){
+          // Before calling the original callback, check if 'this' is noa
+          // noa's tick binds itself via .bind(this) or arrow function
+          // We can't get 'this' from the callback, but we can scan window after each frame
+          cb(ts);
+          if(!G.injected){
+            scanWindowDeep();
+          }
+        };
+        return _origRAF.call(window, wrappedCb);
+      }
+      return _origRAF.call(window, cb);
+    };
+    window.requestAnimationFrame = makeNative(hookedRAF, _origRAF);
+    dbg('4.rAF: installed');
+  }catch(e){dbg('4.rAF err:'+e.message);}
+}
+
+// Method 5: Function.prototype.call hook
 function hookFnCall(){
   try{
-    var captured=false;
     var hookedCall=function(thisArg){
-      if(!captured){
+      if(!G.injected){
         for(var i=0;i<Math.min(arguments.length,5);i++){
           try{
             var a=arguments[i];
-            if(a&&a.entities&&(a.bloxd||a.camera||a.rendering)){captured=true;setNoa(a,'fn.call');break;}
+            if(a&&typeof a==='object'&&isNoa(a)){setNoa(a,'fn.call');break;}
           }catch(e){}
         }
       }
       return _origCall.apply(this,arguments);
     };
     Function.prototype.call=makeNative(hookedCall,_origCall);
-    dbg('4.fn.call installed');
-  }catch(e){dbg('4.fn.call err:'+e.message);}
+    dbg('5.fn.call: installed');
+  }catch(e){dbg('5.fn.call err:'+e.message);}
 }
 
-// 5. Window + BABYLON scan
-function scanWindow(){
-  try{if(window.noa&&window.noa.entities)return setNoa(window.noa,'win.noa');}catch(e){}
-  // BABYLON scene
+// Method 6: Deep window scan + BABYLON + canvas
+function scanWindowDeep(){
+  if(G.injected) return false;
+  // Check window.noa
+  try{if(window.noa&&isNoa(window.noa))return setNoa(window.noa,'win.noa');}catch(e){}
+
+  // BABYLON scene scan
   try{
     if(window.BABYLON){
-      dbg('5.scan: BABYLON found');
-      var eng=BABYLON.Engine.LastCreatedEngine||(BABYLON.Engine.Instances&&BABYLON.Engine.Instances[0]);
+      var eng=null;
+      try{eng=BABYLON.Engine.LastCreatedEngine;}catch(e){}
+      if(!eng)try{eng=BABYLON.Engine.Instances&&BABYLON.Engine.Instances[0];}catch(e){}
       if(eng&&eng.scenes){
         for(var si=0;si<eng.scenes.length;si++){
           var scene=eng.scenes[si];
-          if(scene._noa&&scene._noa.entities)return setNoa(scene._noa,'bab._noa');
-          if(scene.metadata&&scene.metadata.noa)return setNoa(scene.metadata.noa,'bab.meta');
+          // Check scene metadata
+          if(scene.metadata){
+            if(checkForNoa(scene.metadata,'bab.meta',0)) return true;
+          }
+          // Check scene._noa or other private props
+          var sk;try{sk=Object.keys(scene);}catch(e){continue;}
+          for(var i=0;i<sk.length;i++){
+            try{var v=scene[sk[i]];if(v&&typeof v==='object'&&isNoa(v))return setNoa(v,'bab.scene.'+sk[i]);}catch(e){}
+          }
+          // Check meshes' metadata
+          if(scene.meshes){
+            for(var mi=0;mi<Math.min(scene.meshes.length,5);mi++){
+              try{if(scene.meshes[mi].metadata&&isNoa(scene.meshes[mi].metadata))return setNoa(scene.meshes[mi].metadata,'bab.mesh');}catch(e){}
+            }
+          }
         }
       }
     }
   }catch(e){}
-  // Deep window scan (2 levels)
-  try{
-    var keys=Object.keys(window);
-    for(var i=0;i<keys.length;i++){
-      try{
-        var v=window[keys[i]];
-        if(!v||typeof v!=='object'||v===window||v===document) continue;
-        if(v.entities){if(setNoa(v,'win.'+keys[i]))return true;}
-        var sk=Object.keys(v);
-        for(var j=0;j<Math.min(sk.length,30);j++){
-          try{var sub=v[sk[j]];if(sub&&typeof sub==='object'&&sub.entities){if(setNoa(sub,'win2'))return true;}}catch(e2){}
-        }
-      }catch(e){}
-    }
-  }catch(e){}
-  dbg('5.scan: nothing'); return false;
+
+  // Deep window scan: 3 levels, skip known non-game
+  var skip={document:1,location:1,navigator:1,performance:1,chrome:1,caches:1,cookieStore:1,
+    localStorage:1,sessionStorage:1,indexedDB:1,crypto:1,speechSynthesis:1,visualViewport:1,
+    screen:1,history:1,scheduler:1,launchQueue:1,documentPictureInPicture:1,
+    __bx43:1,BABYLON:1,dataLayer:1};
+  var keys;try{keys=Object.keys(window);}catch(e){return false;}
+  for(var i=0;i<keys.length;i++){
+    if(skip[keys[i]])continue;
+    try{
+      var v=window[keys[i]];
+      if(!v||typeof v!=='object'||v===window)continue;
+      if(isNoa(v)) return setNoa(v,'win.'+keys[i]);
+      // Level 2
+      var sk2;try{sk2=Object.keys(v);}catch(e2){continue;}
+      for(var j=0;j<Math.min(sk2.length,40);j++){
+        try{
+          var s2=v[sk2[j]];
+          if(!s2||typeof s2!=='object'||s2===window||s2===v)continue;
+          if(isNoa(s2)) return setNoa(s2,'win2.'+keys[i]+'.'+sk2[j]);
+          // Level 3
+          var sk3;try{sk3=Object.keys(s2);}catch(e3){continue;}
+          for(var k=0;k<Math.min(sk3.length,20);k++){
+            try{var s3=s2[sk3[k]];if(s3&&typeof s3==='object'&&isNoa(s3))return setNoa(s3,'win3');}catch(e4){}
+          }
+        }catch(e2){}
+      }
+    }catch(e){}
+  }
+  return false;
 }
 
-// ═══ LOOP ═══
-var loopId=null, lastKA=0, lastAC=0, lastAnch=0, lastCart=0, lastMace=0, origSpd=null, prevY=null;
+// LOOP
+var loopId=null,lastKA=0,lastAC=0,lastAnch=0,lastCart=0,lastMace=0,origSpd=null,prevY=null;
 function startLoop(){if(loopId)return;loopId=setInterval(tick,50);}
 function canAttack(){
   if(!M.antiBan.on)return true;
   var now=Date.now();
   if(now-G.attackResetTime>1000){G.attackCount=0;G.attackResetTime=now;}
   if(G.attackCount>=S.abMaxAPS)return false;
-  G.attackCount++; return true;
+  G.attackCount++;return true;
 }
 function getAtkDelay(){return M.antiBan.on?rand(S.abDelayMin,S.abDelayMax):1000/S.kaCPS;}
 
 function tick(){
-  if(!G.noa||!G.injected) return;
-  var now=Date.now(), myPos=game.getPos(G.pid); if(!myPos) return;
+  if(!G.noa||!G.injected)return;
+  var now=Date.now(),myPos=game.getPos(G.pid);if(!myPos)return;
 
   if(M.speed.on){try{var mv=game.getMove(G.pid);if(mv){if(origSpd===null)origSpd=mv.maxSpeed;mv.maxSpeed=origSpd*(M.antiBan.on?Math.min(S.speedMult,1.3):S.speedMult);}}catch(e){}}
   else if(origSpd!==null){try{var mv2=game.getMove(G.pid);if(mv2)mv2.maxSpeed=origSpd;}catch(e){}origSpd=null;}
@@ -366,15 +497,15 @@ function tick(){
   if(M.autoMace.on){try{var mn=game.getItemName(G.pid).toLowerCase();if(mn.indexOf('mace')!==-1){var curY=myPos[1];if(prevY!==null&&prevY-curY>1.5){var pl=game.getPlayers();if(pl.length>0&&pl[0].dist<5&&now-lastMace>200){game.lookAt(pl[0].pos,myPos);game.click(0);lastMace=now;}}prevY=curY;}else prevY=null;}catch(e){}}
 
   var players=[];
-  if(M.killAura.on||M.aimbot.on||M.triggerBot.on) players=game.getPlayers();
+  if(M.killAura.on||M.aimbot.on||M.triggerBot.on)players=game.getPlayers();
   if(M.killAura.on&&players.length>0){var kd=getAtkDelay();if(now-lastKA>=kd&&canAttack()){for(var i=0;i<players.length;i++){if(players[i].dist<=S.kaRange){game.lookAt(players[i].pos,myPos);game.click(0);lastKA=now;break;}}}}
-  if(M.aimbot.on&&players.length>0&&players[0].dist<20) game.lookAt(players[0].pos,myPos);
+  if(M.aimbot.on&&players.length>0&&players[0].dist<20)game.lookAt(players[0].pos,myPos);
   if(M.triggerBot.on){try{if(G.noa._targetedEntity&&canAttack())game.click(0);}catch(e){}}
   if(M.autoClickL.on){var ad=M.antiBan.on?rand(S.abDelayMin,S.abDelayMax):1000/S.aclickCPS;if(now-lastAC>=ad&&canAttack()){game.click(0);lastAC=now;}}
   if(M.scaffold.on){try{var ph4=game.getPhysics(G.pid);if(ph4&&ph4.body&&ph4.body.velocity&&ph4.body.velocity[1]<-0.1)game.click(2);}catch(e){}}
 }
 
-// ═══ ESP ═══
+// ESP
 var espCvs=null,espCtx=null,espAnim=null;
 function startESP(){if(espCvs)return;espCvs=document.createElement('canvas');espCvs.style.cssText='position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:999998';document.body.appendChild(espCvs);espCtx=espCvs.getContext('2d');espDraw();}
 function stopESP(){if(espAnim)cancelAnimationFrame(espAnim);if(espCvs)espCvs.remove();espCvs=null;espCtx=null;espAnim=null;}
@@ -403,7 +534,7 @@ function w2s(wp,mp){
   return{x:sx,y:sy};
 }
 
-// ═══ UI ═══
+// UI
 var panel,statusEl,curCat='Combat';
 function createUI(){
   var old=document.getElementById('bx-p');if(old)old.remove();
@@ -413,7 +544,7 @@ function createUI(){
     +'.bxH{display:flex!important;align-items:center!important;justify-content:space-between!important;padding:10px 12px!important;background:rgba(0,255,136,0.08)!important;cursor:move!important}'
     +'.bxH span{font-weight:700!important;font-size:14px!important;color:#0f8!important}'
     +'#bx-st{padding:5px 12px!important;font-size:11px!important;color:#888!important;border-bottom:1px solid rgba(255,255,255,0.05)!important}'
-    +'#bx-dbg{padding:4px 8px!important;font-size:9px!important;color:#666!important;font-family:monospace!important;white-space:pre-wrap!important;word-break:break-all!important;max-height:100px!important;overflow-y:auto!important;background:rgba(0,0,0,0.3)!important;border-bottom:1px solid rgba(255,255,255,0.05)!important;display:none!important}'
+    +'#bx-dbg{padding:4px 8px!important;font-size:9px!important;color:#666!important;font-family:monospace!important;white-space:pre-wrap!important;word-break:break-all!important;max-height:120px!important;overflow-y:auto!important;background:rgba(0,0,0,0.3)!important;border-bottom:1px solid rgba(255,255,255,0.05)!important;display:none!important}'
     +'#bx-p.showDbg #bx-dbg{display:block!important}'
     +'#bx-tabs{display:flex!important;padding:3px!important;gap:2px!important;border-bottom:1px solid rgba(255,255,255,0.05)!important;flex-wrap:wrap!important}'
     +'.bxT{flex:1!important;padding:5px 0!important;text-align:center!important;font-size:10px!important;border-radius:6px!important;cursor:pointer!important;color:#888!important;background:0 0!important;border:0!important;min-width:46px!important}'
@@ -426,27 +557,23 @@ function createUI(){
     +'.bxG.on{background:rgba(0,255,136,0.5)!important}'
     +'.bxG::after{content:""!important;position:absolute!important;top:2px!important;left:2px!important;width:16px!important;height:16px!important;border-radius:50%!important;background:#fff!important;transition:transform .2s!important}.bxG.on::after{transform:translateX(18px)!important}'
     +'.bxMin{background:0 0!important;border:0!important;color:#888!important;font-size:16px!important;cursor:pointer!important;padding:0 3px!important}'
-    +'#bx-ms::-webkit-scrollbar{width:3px!important}#bx-ms::-webkit-scrollbar-thumb{background:rgba(0,255,136,0.3)!important;border-radius:2px!important}'
-    +'.bxC #bx-tabs,.bxC #bx-ms,.bxC #bx-st,.bxC #bx-dbg{display:none!important}';
+    +'#bx-ms::-webkit-scrollbar{width:3px!important}#bx-ms::-webkit-scrollbar-thumb{background:rgba(0,255,136,0.3)!important;border-radius:2px!important}';
   document.head.appendChild(s);
 
   panel=document.createElement('div');panel.id='bx-p';
   var hdr=document.createElement('div');hdr.className='bxH';
-  hdr.innerHTML='<span>BX v4.2</span>';
-  // Debug toggle
+  hdr.innerHTML='<span>BX v4.3</span>';
   var db=document.createElement('button');db.className='bxMin';db.textContent='?';db.title='Toggle debug';
   db.onclick=function(e){e.stopPropagation();panel.classList.toggle('showDbg');};
   hdr.appendChild(db);
-  // Minimize
-  var mb=document.createElement('button');mb.className='bxMin';mb.textContent='−';
-  mb.onclick=function(e){e.stopPropagation();panel.classList.toggle('bxC');mb.textContent=panel.classList.contains('bxC')?'+':'−';};
+  var mb=document.createElement('button');mb.className='bxMin';mb.textContent='-';
+  mb.onclick=function(e){e.stopPropagation();panel.classList.toggle('bxC');mb.textContent=panel.classList.contains('bxC')?'+':'-';};
   hdr.appendChild(mb);
   panel.appendChild(hdr);
 
   statusEl=document.createElement('div');statusEl.id='bx-st';
   statusEl.textContent='Injecting...';panel.appendChild(statusEl);
 
-  // Debug log area (hidden by default, tap ? to show)
   var dbgEl=document.createElement('div');dbgEl.id='bx-dbg';
   dbgEl.textContent='(debug log)';panel.appendChild(dbgEl);
 
@@ -490,7 +617,7 @@ function renderMods(){
 function updateStatus(msg){
   if(!statusEl)return;
   if(msg){statusEl.textContent=msg;return;}
-  if(G.injected){statusEl.textContent='✓ '+G.method+' | #'+G.pid;statusEl.style.color='#0f8';}
+  if(G.injected){statusEl.textContent='OK '+G.method+' | #'+G.pid;statusEl.style.color='#0f8';}
 }
 
 function makeDrag(el,handle){
@@ -506,34 +633,35 @@ function makeDrag(el,handle){
   document.addEventListener('mouseup',end);
 }
 
-// ═══ BOOT ═══
+// BOOT
 function boot(){
   createUI();
   hookFnCall();
-  dbg('boot: starting injection');
+  hookRAF();
+  dbg('boot: start');
 
-  var attempts=0, maxAttempts=60;
+  var attempts=0,maxAttempts=40;
   function tryInject(){
     attempts++;
-    if(G.injected) return;
+    if(G.injected)return;
     updateStatus('Injecting ('+attempts+'/'+maxAttempts+')');
 
-    if(hookChunk()) return;
-    if(hookDescriptor()) return;
-    if(hookArrayScan()) return;
-    if(scanWindow()) return;
+    if(hookChunk())return;
+    if(hookDescriptor())return;
+    if(hookArrayScan())return;
+    scanWindowDeep();
+    if(G.injected)return;
 
     if(attempts<maxAttempts){
-      setTimeout(tryInject,500);
+      setTimeout(tryInject, attempts<10?300:1000);
     } else {
-      updateStatus('✗ Failed');
+      updateStatus('X Failed');
       statusEl.style.color='#f44';
-      dbg('FAILED after '+maxAttempts+' attempts. Tap ? for log');
-      // Show debug automatically on failure
+      dbg('FAILED '+maxAttempts+' attempts');
       panel.classList.add('showDbg');
     }
   }
-  setTimeout(tryInject,300);
+  setTimeout(tryInject,500);
 }
 
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',boot);
